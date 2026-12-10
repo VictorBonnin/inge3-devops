@@ -1,0 +1,124 @@
+---
+title: "Rendus — Event-Driven Architecture et NoSQL appliqués au projet rental"
+subtitle: "Un rendu par lab, avec les preuves capturées sur la plateforme en fonctionnement"
+date: 2026-12-10
+---
+
+## Contexte
+
+Le projet de départ est le monorepo [`charroux/rental`](https://github.com/charroux/rental)
+au checkpoint 03 : un service Java `car-rental-service` qui appelle en HTTP un
+service Python `pricing-service`. Les labs du cours
+[Event-Driven Architecture](https://github.com/charroux/EventDrivenArchitecture)
+et les fonctionnalités du cours [NoSQL](https://github.com/charroux/NoSQL) ont
+été implémentés dans ce projet.
+
+Les labs s'appuient sur l'étude de cas `rentalservice` (enchères, routeur
+Python, Angular). Ce projet n'en reprend pas le code. Il en transpose les
+concepts sur `rental`, ce qui donne trois microservices qui fonctionnent en
+permanence.
+
+| Microservice | Technologie | Port | Rôle | Stockage |
+|---|---|---:|---|---|
+| `car-rental-service` | Java 17, Spring Boot 3.4 | 8080 | Catalogue, **réservation** (agrégat `Rental`), producteur de `RentalConfirmed` via un outbox | MongoDB `rental` |
+| `insurance-service` | Java 17, Spring Boot 3.4 | 8081 | Consommateur : agrégat `InsuranceOffer` + **projection CQRS** `rental_views` ; producteur de `InsuranceOfferProposed/Accepted` | MongoDB `insurance` |
+| `pricing-service` | Python 3.12, FastAPI | 8000 | Tarification synchrone, cache Redis, **nouvel abonné** « demande par catégorie » | Redis |
+
+Infrastructure : MongoDB 8 (replica set `rs0` pour les transactions),
+RabbitMQ 4.1 (courtier cible), Redis 7.2 (cache, compteurs, et Redis Lists comme
+transport de référence) et Prometheus (profil `observability`).
+
+## Correspondance étude de cas → projet
+
+| Étude de cas `rentalservice` | Projet `rental` |
+|---|---|
+| `AuctionWon` V1 | `RentalConfirmed` V1 **et V2** (`contracts/events/rental-confirmed`) |
+| Rental service (PostgreSQL) | `car-rental-service` (MongoDB `rental`, outbox transactionnel) |
+| Insurance service | `insurance-service` (agrégat `insurance_offers`) |
+| Rental Query service | module `query` d'`insurance-service` (collections `rental_views` + `projection_events`, file dédiée) |
+| Routeur d'événements Python | Mode Redis : fan-out atomique en Lua côté producteur. Mode RabbitMQ : exchange `topic` |
+| Descripteurs `contracts/subscriptions` | `infra/rabbitmq/definitions.json` (bindings) et `events.redis.routes` |
+| Appel gRPC d'enchère (synchrone) | Appel REST `car-rental → pricing` (synchrone) |
+| Notification (labs annexes) | Abonné `pricing-service` ajouté sans modifier le producteur |
+
+## Architecture cible
+
+```{mermaid}
+flowchart LR
+  client([Client HTTP])
+  subgraph car[car-rental-service :8080]
+    api[POST /rentals]
+    tx[(MongoDB rental<br/>rentals + outbox_events)]
+    relay[Relais outbox]
+  end
+  pricing[pricing-service :8000<br/>POST /quotes]
+  redis[(Redis<br/>cache, compteurs, ZSET)]
+  subgraph mq[RabbitMQ]
+    re{{rental.events<br/>topic}}
+    ie{{insurance.events<br/>topic}}
+    q1[[insurance-service.rental-events]]
+    q2[[rental-query.events]]
+    q3[[pricing-service.rental-events]]
+  end
+  subgraph ins[insurance-service :8081]
+    offer[Agrégat InsuranceOffer]
+    view[Projection rental_views]
+    irelay[Relais outbox]
+    itx[(MongoDB insurance)]
+  end
+  client --> api
+  api -- HTTP synchrone --> pricing
+  pricing --- redis
+  api -- 1 transaction --> tx
+  tx --> relay -- confirm --> re
+  re -- rental.confirmed.v2 --> q1 --> offer
+  re -- rental.confirmed.v1 --> q2 --> view
+  re -- rental.confirmed.v2 --> q3 --> pricing
+  offer --> itx --> irelay -- confirm --> ie
+  ie -- insurance.offer-*.v1 --> q2
+```
+
+## Lancer et vérifier la plateforme
+
+```bash
+docker compose up --build --detach --wait        # transport RabbitMQ (défaut)
+python scripts/course.py integration             # contrat HTTP + chemin événementiel
+python scripts/course.py resilience              # RabbitMQ arrêté puis redémarré
+EVENTS_TRANSPORT=redis-lists docker compose up -d car-rental-service insurance-service
+docker compose --profile observability up -d prometheus   # http://localhost:9090
+```
+
+Interfaces utiles : RabbitMQ `http://localhost:15672` (`ops-admin` /
+`ops-admin-dev`, identifiants de développement), API d'exploitation protégée par
+l'en-tête `X-Admin-Token: local-dev-only`.
+
+## État des tests (exécutés le 2026-12-10)
+
+| Suite | Résultat |
+|---|---|
+| `car-rental-service` (JUnit, Checkstyle) | 83 tests, 0 échec |
+| `insurance-service` (JUnit, Checkstyle) | 47 tests, 0 échec |
+| `pricing-service` (pytest, Ruff lint + format) | 29 tests, 0 échec |
+| Intégration Compose (`tests/integration`) | 7 tests, 0 échec + scénario `resilience` OK |
+| Politique supply chain (`course.py supply-chain-policy`) | OK : images de base épinglées par digest |
+
+Les tests Java incluent des **tests de contrat** : les événements produits et
+les exemples publiés sont validés contre les JSON Schemas de `contracts/`.
+
+## Rendus
+
+| Lab | Rendu | Implémentation principale |
+|---|---|---|
+| 01 | [Des appels distants aux faits publiés](lab01-origines-integration-evenementielle.qmd) | `POST /rentals`, comparaison REST et événements |
+| 02 | [Faits, vues locales et Redis Lists](lab02-faits-vues-locales-redis-lists.qmd) | Contrat `RentalConfirmed`, `rental_views`, transport Redis Lists |
+| 03 | [Garanties et reprise](lab03-garanties-reprise.qmd) | Matrice de défaillances, DLQ, rejeu, runbook |
+| 04 | [Topologie RabbitMQ](lab04-topologie-rabbitmq.qmd) | `definitions.json`, exchanges `topic`, nouvel abonné |
+| 05 | [Fiabilité RabbitMQ](lab05-fiabilite-rabbitmq.qmd) | Confirms, ack manuel, prefetch, retry TTL, DLQ |
+| 06 | [Outbox, contrats et évolution](lab06-outbox-contrats-evolution.qmd) | Outbox MongoDB + relais, V1 → V2 |
+| 07 | [Sécurité, observabilité, clinique](lab07-securite-observabilite.qmd) | Corrélation, ACL, métriques, alertes, runbook |
+| 08 | [Kafka (optionnel, conception)](lab08-kafka-log-retenu.qmd) | Conception uniquement, conformément au lab |
+| NoSQL | [Fonctionnalités NoSQL](nosql-fonctionnalites.qmd) | Redis (String, Hash, ZSET, Lists) et MongoDB (documents, index, agrégation, agrégat, projection) |
+
+Les sorties de commandes reproduites dans les rendus proviennent de la
+plateforme Compose exécutée le 2026-12-10. Les identifiants (UUID, `RENT-…`)
+changent à chaque exécution.

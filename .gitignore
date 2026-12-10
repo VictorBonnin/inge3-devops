@@ -30,3 +30,7 @@ htmlcov/
 
 # Quarto render output
 course/_site/
+
+# Quarto render output of the lab reports
+rendus/_site/
+rendus/.quarto/

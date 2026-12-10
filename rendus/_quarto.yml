@@ -1,0 +1,41 @@
+project:
+  type: website
+  output-dir: _site
+
+website:
+  title: "Rendus EDA & NoSQL — projet rental"
+  navbar:
+    left:
+      - href: index.qmd
+        text: Accueil
+      - text: Labs EDA
+        menu:
+          - href: lab01-origines-integration-evenementielle.qmd
+            text: "Lab 01 — Des appels distants aux faits publiés"
+          - href: lab02-faits-vues-locales-redis-lists.qmd
+            text: "Lab 02 — Faits, vues locales et Redis Lists"
+          - href: lab03-garanties-reprise.qmd
+            text: "Lab 03 — Garanties et reprise"
+          - href: lab04-topologie-rabbitmq.qmd
+            text: "Lab 04 — Topologie RabbitMQ"
+          - href: lab05-fiabilite-rabbitmq.qmd
+            text: "Lab 05 — Fiabilité RabbitMQ"
+          - href: lab06-outbox-contrats-evolution.qmd
+            text: "Lab 06 — Outbox, contrats et évolution"
+          - href: lab07-securite-observabilite.qmd
+            text: "Lab 07 — Sécurité, observabilité, clinique"
+          - href: lab08-kafka-log-retenu.qmd
+            text: "Lab 08 (optionnel) — Kafka"
+      - href: nosql-fonctionnalites.qmd
+        text: NoSQL
+
+lang: fr
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-copy: true
+    code-overflow: wrap
+    number-sections: false
