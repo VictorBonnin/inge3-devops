@@ -1,0 +1,201 @@
+---
+title: "Lab 07 — Clinique d'architecture : sécurité, observabilité, reprise"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif
+
+Évaluer la cible RabbitMQ à travers trois angles : sécurité, observabilité et
+reprise par un opérateur, avec des preuves.
+
+## Ce qui a été implémenté
+
+| Élément | Fichier |
+|---|---|
+| Identifiant de corrélation HTTP → MDC → outbox → AMQP → consommateurs | `CorrelationIdFilter` (×2), `PricingClientConfiguration` (propagation), `main.py` (middleware pricing) |
+| Identités RabbitMQ par service, moindre privilège | `infra/rabbitmq/init-users.sh` (pas de compte `guest`, `configure = ^$`) |
+| API d'exploitation protégée | `AdminTokenInterceptor` sur `/admin/**` (`X-Admin-Token`, comparaison à temps constant, appliqué au chemin normalisé : `/admin;x=1/…` ou `/%61dmin/…` sont aussi refusés, testé) |
+| Métriques applicatives | Actuator + Micrometer Prometheus : `outbox_*`, `events_consumed_total`, `events_failures_total`, `events_lag_seconds` |
+| Métriques du courtier | Plugin `rabbitmq_prometheus` par objet (`:15692/metrics/per-object`) |
+| Règles d'alerte | `infra/observability/alerts.yml` (Prometheus, profil `observability`) |
+| Sondes | `/health` (vivacité), `/actuator/health/readiness` (MongoDB seulement) |
+
+## 1. Parcours retenu
+
+**Confirmation de location** (`POST /rentals`, équivalent de la fin
+d'enchère), puis **réaction aval** : une offre d'assurance est proposée
+(`InsuranceOfferProposed`) et visible dans `GET /insurance/offers/{rentalId}`.
+
+## 2. Indicateur visible par l'utilisateur et objectif
+
+| | Définition |
+|---|---|
+| **SLI** | Délai entre `occurredAt` (commit de la réservation) et le traitement réussi par `insurance-service`, mesuré par `events_lag_seconds{consumer="insurance-service"}` (histogramme) |
+| **SLO** | p95 < **10 s** sur 28 jours glissants, et 99,9 % des confirmations reçoivent une offre en moins de 15 min (budget couvrant une panne courte de RabbitMQ absorbée par l'outbox) |
+| Signal complémentaire | `outbox_oldest_unpublished_age_seconds` : la part du délai passée chez le producteur |
+
+Mesure observée sur la plateforme :
+
+```text
+events_lag_seconds_count{consumer="insurance-service"} 1
+events_lag_seconds_sum{consumer="insurance-service"} 0.584093628
+events_lag_seconds_max{consumer="rental-query"} 0.578369702
+outbox_oldest_unpublished_age_seconds{application="car-rental-service"} 0.0
+```
+
+Environ 0,6 s, dont l'essentiel est la période de scrutation de l'outbox
+(500 ms).
+
+## 3. Champs de corrélation de bout en bout
+
+| Étape | Support | Champ |
+|---|---|---|
+| Requête client | En-tête HTTP | `X-Correlation-Id`, généré s'il est absent ou invalide (`[A-Za-z0-9._-]{1,128}`) et renvoyé dans la réponse |
+| Appel au service de tarification | En-tête HTTP | `X-Correlation-Id`, propagé par l'intercepteur `RestClient` |
+| Agrégat et outbox | MongoDB | `rentals.correlation_id`, `outbox_events.correlation_id` |
+| Publication | AMQP + payload | propriété `correlation_id`, propriété `message_id = eventId`, champ `correlationId` (nécessaire en mode Redis, qui n'a pas d'en-têtes) |
+| Consommation | Journaux (MDC) | `corr=… event=…` sur chaque ligne |
+| Causalité | Payload | `InsuranceOffer*.sourceEventId` = `eventId` du `RentalConfirmed` |
+
+Preuve : une seule valeur suit la requête à travers les **trois** services.
+
+```text
+### Corrélation sur les 3 services : lab07-pricing-104647 (RENT-A10BAD27)
+--- car-rental-service
+09:46:47.933Z INFO [car-rental-service,corr=lab07-pricing-104647,event=] BookingService: Rental RENT-A10BAD27 confirmed for XYZ789 and 2 outbox event(s) staged
+09:46:48.291Z INFO [car-rental-service,corr=lab07-pricing-104647,event=7690326e-…] OutboxRelay: Published RentalConfirmed v1 for RENT-A10BAD27 via rabbitmq
+--- pricing-service
+09:46:47,817 INFO pricing POST /quotes -> 200 [corr=lab07-pricing-104647]
+09:46:48,308 INFO app.consumer RentalConfirmed 7690326e-aeee-4f78-b80c-7fe391ce827f -> applied [corr=lab07-pricing-104647]
+--- insurance-service
+09:46:48.443Z INFO [insurance-service,corr=lab07-pricing-104647,event=7690326e-…] EventProcessor: rental-query RentalConfirmed v1 -> APPLIED via rabbitmq
+09:46:48.450Z INFO [insurance-service,corr=lab07-pricing-104647,event=7690326e-…] EventProcessor: insurance-service RentalConfirmed v2 -> APPLIED via rabbitmq
+09:46:48.842Z INFO [insurance-service,corr=lab07-pricing-104647,event=d734cf96-…] OutboxRelay: Published InsuranceOfferProposed v1 for RENT-A10BAD27 via rabbitmq
+09:46:48.854Z INFO [insurance-service,corr=lab07-pricing-104647,event=d734cf96-…] EventProcessor: rental-query InsuranceOfferProposed v1 -> APPLIED via rabbitmq
+```
+
+## 4. Identités et permissions sur le courtier
+
+| Identité | configure | write | read | Justification |
+|---|---|---|---|---|
+| `car-rental-service` | `^$` | `^rental\.events$` | `^$` | Publie ses faits, ne lit rien, ne déclare rien |
+| `insurance-service` | `^$` | `^(insurance\.events\|events\.dead-letter\|amq\.default)$` | `^(insurance-service\.rental-events.*\|rental-query\.events.*)$` | Publie ses faits, met en DLQ et rejoue (exchange par défaut), lit ses deux files et leurs DLQ |
+| `pricing-service` | `^$` | `^events\.dead-letter$` | `^pricing-service\.rental-events.*$` | Lit sa file, met en DLQ |
+| `ops-admin` | `.*` | `.*` | `.*` | Opérateur (interface d'administration, purge) ; à restreindre en production |
+| `guest` | — | — | — | **Absent** : l'import de `definitions.json` au démarrage ne le crée pas |
+
+Les mots de passe sont injectés par variables d'environnement (valeurs de
+développement par défaut dans Compose). Aucun mot de passe ni hash n'est
+versionné dans `definitions.json`, ce qui est compatible avec le scan
+Gitleaks de la CI.
+
+```text
+$ rabbitmqctl list_permissions
+insurance-service	^$	^(insurance\.events|events\.dead-letter|amq\.default)$	^(insurance-service\.rental-events.*|rental-query\.events.*)$
+pricing-service	^$	^events\.dead-letter$	^pricing-service\.rental-events.*$
+ops-admin	.*	.*	.*
+car-rental-service	^$	^rental\.events$	^$
+
+### car-rental-service ne peut pas consommer la file insurance
+ChannelClosedByBroker (403, "ACCESS_REFUSED - read access to queue 'insurance-service.rental-events' in vhost '/' refused for user 'car-rental-service'")
+### insurance-service ne peut pas publier un faux RentalConfirmed
+ChannelClosedByBroker (403, "ACCESS_REFUSED - write access to exchange 'rental.events' in vhost '/' refused for user 'insurance-service'")
+```
+
+La seconde ligne garantit l'**authenticité de la source** au niveau du
+courtier : seul `car-rental-service` peut émettre sur `rental.events`.
+
+## 5. Classification des champs sensibles
+
+| Champ | Classe | Où il apparaît | Mesure |
+|---|---|---|---|
+| `customerId` | Donnée personnelle (pseudonyme) | Événement, offre, vue, DLQ | Jamais journalisé. API d'exploitation sous jeton. Purge des DLQ après analyse |
+| `plateNumber` | Donnée personnelle indirecte | Événement, journaux (`confirmed for XYZ789`) | À masquer dans les journaux de production |
+| Prix, primes | Confidentiel métier | Événement, documents | Accès au courtier restreint par identité |
+| `options` | Faible | Événement V2 | — |
+| `correlationId`, `eventId` | Technique | Partout | Format contrôlé (pas d'injection dans les journaux) |
+| `x-failure-message` (DLQ) | Technique, peut contenir des détails internes | En-têtes de la DLQ | Tronqué à 500 caractères, lisible seulement par l'opérateur |
+
+## 6. Alertes
+
+| Alerte | Expression (`infra/observability/alerts.yml`) | Couvre |
+|---|---|---|
+| `OutboxPublicationLagging` | `outbox_oldest_unpublished_age_seconds > 60` pendant 2 min | Âge de l'outbox (courtier indisponible, relais bloqué) |
+| `OutboxRowsFailed` | `outbox_events{status="FAILED"} > 0` | Ligne abandonnée (par exemple, version sans binding) |
+| `QueueBacklogGrowing` | `rabbitmq_queue_messages_ready > 100` (hors `.retry`/`.dlq`) pendant 5 min | Âge de la file, approché par la profondeur (le courtier n'expose pas l'âge du plus ancien message d'une file classique) |
+| `RetryRateHigh` | `rate(events_failures_total{disposition="retry"}[5m]) > 0.2` | Croissance des retries |
+| `DeadLettersPresent` | `rabbitmq_queue_messages{queue=~".*\\.dlq$"} > 0` pendant 1 min | Lettres mortes |
+| `ConsumerLagSloBreach` | p95 de `events_lag_seconds` > 10 s pendant 10 min | SLO de la section 2 |
+
+Preuve : les règles sont chargées, les cibles sont scrutées, et l'alerte DLQ
+**se déclenche** après l'injection d'un message empoisonné.
+
+```text
+OutboxPublicationLagging -> ok inactive
+OutboxRowsFailed -> ok inactive
+QueueBacklogGrowing -> ok inactive
+RetryRateHigh -> ok inactive
+DeadLettersPresent -> ok inactive
+ConsumerLagSloBreach -> ok inactive
+car-rental-service up
+insurance-service up
+rabbitmq up
+
+### Alerte DeadLettersPresent après un message empoisonné (for: 1m)
+$ curl -s localhost:9090/api/v1/alerts
+DeadLettersPresent insurance-service.rental-events.dlq firing 2026-12-10T09:47:53.55158923Z | Dead letters waiting in insurance-service.rental-events.dlq
+```
+
+## 7. Runbook de réparation et de rejeu {#runbook}
+
+### A. `OutboxPublicationLagging` / `OutboxRowsFailed`
+
+1. `curl -H "X-Admin-Token: $ADMIN_TOKEN" localhost:8080/admin/outbox` :
+   répartition par état et âge.
+2. Courtier joignable (`rabbitmq-diagnostics check_port_connectivity`) ?
+   Sinon, rétablir le courtier ; les lignes `PENDING` repartent seules
+   (preuve `course.py resilience`).
+3. Lignes `FAILED` : lire `last_error` dans MongoDB
+   (`db.outbox_events.find({status:"FAILED"})`).
+   - `NO_ROUTE` : aucun abonné pour cette version. Soit c'est voulu (retrait
+     de V1, lab 06) et on purge, soit un binding manque et on le corrige dans
+     `definitions.json`.
+   - Autre erreur : corriger, puis `POST /admin/outbox/{id}/retry`.
+
+### B. `DeadLettersPresent`
+
+Procédure complète dans le
+[lab 03](lab03-garanties-reprise.qmd#runbook-dlq) : inspection non
+destructive, classement par motif, correctif, rejeu d'**un** message, puis du
+reste.
+
+### Condition d'abandon
+
+Arrêter le rejeu et escalader si :
+
+- un message rejoué revient en DLQ ;
+- `events_failures_total{disposition="retry"}` augmente pendant le rejeu ;
+- le motif est `MALFORMED_JSON` ou `INVALID_*` (rejouer ne corrigera jamais un
+  payload faux) ;
+- la DLQ contient des faits plus anciens que la dernière reconstruction de
+  projection, ce qui demande une analyse d'ordre avant tout rejeu.
+
+## 8. Grille d'évaluation de l'architecture
+
+| Dimension | Note (/5) | Preuve | Écart restant |
+|---|---:|---|---|
+| Publication fiable | 5 | Outbox transactionnel, confirms, `mandatory`, reprise après panne du courtier | Scrutation de 500 ms |
+| Livraison et reprise | 4 | Ack manuel, retry TTL, DLQ, rejeu, distinction panne/échec | Un seul nœud : pas de files quorum |
+| Idempotence | 5 | Index uniques, archive `_id = eventId`, Lua `SET NX`, doublons prouvés | — |
+| Contrats | 4 | JSON Schema V1/V2, tests de contrat, preuve de retrait | Pas de registre de schémas central |
+| Sécurité du courtier | 4 | Identités par service, moindre privilège, pas de `guest`, refus 403 prouvés | Pas de TLS AMQP ; mots de passe de développement par défaut |
+| Sécurité applicative | 3 | Jeton d'exploitation, validation des entrées | API métier non authentifiée ; conteneur car-rental exécuté en root (insurance non-root) |
+| Observabilité | 4 | Corrélation sur 3 services, métriques métier et courtier, 6 alertes dont une vérifiée | Pas de traces distribuées (OpenTelemetry) ni de tableau de bord |
+| Exploitabilité | 4 | API d'inspection et de rejeu, runbooks, injection de pannes | Rejeu manuel, pas d'outil de purge sélective |
+
+**Recommandation** : la cible RabbitMQ peut être promue, à trois conditions
+préalables en production : files quorum sur 3 nœuds, TLS AMQP avec
+mots de passe tirés d'un coffre de secrets, et authentification de l'API
+métier. Les mécanismes de fiabilité (outbox, ack, DLQ, idempotence) sont en
+place et éprouvés.
