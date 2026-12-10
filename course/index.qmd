@@ -1,0 +1,35 @@
+---
+title: "Rental DevOps — supports"
+---
+
+Ce site accompagne une formation DevOps d'environ trente heures destinée à des
+étudiants de master. Chaque module part d'un tag Git, fait évoluer le système et
+se termine par un checkpoint vérifiable.
+
+## Module 01 — intégration continue
+
+- [Présentation : concevoir une boucle de retour utile](slides/01-ci.qmd)
+- [TP 01 : rendre la CI observable et bloquante](labs/tp01.qmd)
+
+Point de départ : `checkpoint/00-starter`  
+Résultat attendu : `checkpoint/01-ci`
+
+## Module 02 — chaîne de production logicielle
+
+- [Présentation : établir l'identité et la provenance d'une image](slides/02-supply-chain.qmd)
+- [TP 02 : produire et vérifier les preuves](labs/tp02.qmd)
+
+Point de départ : `checkpoint/01-ci`
+
+Résultat attendu : `checkpoint/02-supply-chain`
+
+## Module 03 — communication inter-services
+
+- [Présentation : relier les services et vérifier le contrat](slides/03-inter-services.qmd)
+- [TP 03 : faire communiquer les services](labs/tp03.qmd)
+- [Corrigé du checkpoint 02 : point de départ](solutions/checkpoint-02.qmd)
+- [Corrigé du checkpoint 03](solutions/checkpoint-03.qmd)
+
+Point de départ : `checkpoint/02-supply-chain`
+
+Résultat attendu : `checkpoint/03-inter-services`

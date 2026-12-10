@@ -1,0 +1,40 @@
+services:
+  car-rental-service:
+    build:
+      context: ./apps/car-rental-service
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_APPLICATION_NAME: car-rental-service
+      PRICING_SERVICE_URL: http://pricing-service:8000
+      PRICING_SERVICE_CONNECT_TIMEOUT: 2s
+      PRICING_SERVICE_READ_TIMEOUT: 3s
+    depends_on:
+      pricing-service:
+        condition: service_healthy
+    networks:
+      - rental-network
+
+  pricing-service:
+    build:
+      context: ./apps/pricing-service
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://localhost:8000/health', timeout=2)
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - rental-network
+
+networks:
+  rental-network:
+    driver: bridge

@@ -1,0 +1,259 @@
+---
+title: "Checkpoint 02"
+subtitle: "Identité, contenu et provenance des images"
+author: "Rental DevOps — Master informatique"
+format:
+  revealjs:
+    theme: [default, ../theme.scss]
+    slide-number: c/t
+    transition: fade
+    background-transition: fade
+    width: 1280
+    height: 720
+    margin: 0.08
+    center: false
+    navigation-mode: linear
+    chalkboard: false
+    footer: "Rental DevOps · Supply chain"
+---
+
+## Objectifs du module
+
+À l'issue du TP, vous saurez :
+
+- distinguer un tag d'un digest ;
+- réduire le risque lié aux actions GitHub tierces ;
+- lire un SBOM SPDX ;
+- expliquer ce que prouvent une signature et une attestation ;
+- vérifier un livrable avant son déploiement.
+
+## Le problème de l'image verte
+
+La CI du checkpoint 01 produit `ghcr.io/.../service:latest`.
+
+Ce nom ne répond pas à trois questions :
+
+- quels octets seront réellement déployés ?
+- quel workflow les a produits ?
+- quelles bibliothèques contient l'image ?
+
+Une réussite passée ne suffit pas si la référence peut changer.
+
+## Tags et digests
+
+```text
+pricing-service:latest
+        |
+        | résolution à un instant donné
+        v
+pricing-service@sha256:8d3f...a91c
+```
+
+Le tag peut désigner un autre manifeste demain. Le digest identifie le contenu.
+
+Dans ce checkpoint, les contrôles portent sur `image@sha256:...`.
+
+## Un digest est une empreinte du contenu {.smaller}
+
+Une fonction de hachage transforme des octets en une empreinte de longueur
+fixe. Le **digest** est cette empreinte.
+
+| Objet identifié | Algorithme utilisé ici | Forme |
+|---|---|---|
+| Commit d'une action | SHA-1 | 40 caractères hexadécimaux |
+| Manifeste d'une image OCI | SHA-256 | `sha256:` puis 64 caractères hexadécimaux |
+
+Les mêmes octets donnent le même digest. Toute modification produit une autre
+empreinte. Le digest permet donc d'adresser un contenu immuable, de détecter
+une substitution et de rattacher toutes les preuves au même objet.
+
+## Références des actions {.smaller}
+
+::: {.small}
+```yaml
+# mutable
+uses: actions/checkout@v7
+
+# immuable et lisible grâce au commentaire
+uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+```
+:::
+
+Une action tierce exécute du code sur le runner et peut accéder au contexte du
+workflow. Un tag comme `v7` peut être déplacé sans modifier ce dépôt.
+
+La référence immuable est l'identifiant complet du commit : dans le format Git
+utilisé ici, un **hash SHA-1 de 40 caractères**. Le commentaire conserve la
+version lisible.
+
+Dependabot surveille les actions et les images déclarées. Il ouvre des pull
+requests qui mettent à jour le SHA d'une action, son commentaire de version et,
+pour une image déjà épinglée, son tag et son digest. La CI reteste chaque mise à
+jour avant fusion.
+
+## Images de base
+
+```dockerfile
+FROM python:3.12-slim@sha256:5e2b...a4fa5b
+```
+
+Le tag communique l'intention. Le digest fixe le manifeste réellement utilisé.
+
+Une mise à jour devient un changement Git visible, testé et réversible.
+
+## Nomenclature logicielle
+
+Le SBOM décrit les composants découverts dans l'image.
+
+```text
+Document SPDX
+├── image et métadonnées
+├── paquets système
+├── bibliothèques applicatives
+├── versions et licences
+└── relations entre composants
+```
+
+Le SBOM soutient l'inventaire et l'analyse d'impact. Il ne prouve pas, seul, qui
+a construit l'image.
+
+## Trois preuves distinctes {.smaller}
+
+| Preuve | Question traitée |
+|---|---|
+| Signature Cosign | Quelle identité a signé ce digest ? |
+| Provenance | Quel workflow et quel commit ont produit ce digest ? |
+| Attestation SBOM | Quel inventaire le producteur associe à ce digest ? |
+
+Ces preuves partagent le même sujet : le digest de l'image.
+
+**Cosign** est l'outil en ligne de commande du projet Sigstore pour signer et
+vérifier des images, des fichiers et des attestations. En mode sans clé, il
+utilise une clé éphémère et un certificat de courte durée qui relie la signature
+à une identité OIDC. Le journal de transparence rend l'opération vérifiable.
+
+## Signature sans clé : OCI et OIDC {.smaller}
+
+| Sigle | Définition | Rôle dans le workflow |
+|---|---|---|
+| OCI | **Open Container Initiative**, spécifications du format d'image et de sa distribution | Le registre stocke le manifeste, les couches et les preuves associées |
+| OIDC | **OpenID Connect**, protocole d'identité fondé sur des jetons signés | GitHub fournit un jeton temporaire qui identifie le dépôt et le workflow |
+
+Cosign crée une clé éphémère, obtient un certificat lié à l'identité OIDC, puis
+signe `image@digest`. La signature est publiée auprès de l'objet OCI. Aucun
+secret de signature permanent ne reste dans le dépôt.
+
+## Provenance et vérification avec `gh`
+
+:::: {.columns}
+
+::: {.column width="48%"}
+**La provenance contient :**
+
+- le sujet, donc le nom et le digest ;
+- le dépôt et le commit source ;
+- l'identité du workflow ;
+- le contexte de génération de la preuve.
+:::
+
+::: {.column width="52%"}
+**`gh` est la CLI officielle de GitHub.** Sa commande :
+
+```bash
+gh attestation verify oci://image@digest \
+  --repo organisation/depot
+```
+
+récupère les attestations, vérifie leur signature et contrôle que le sujet et
+l'identité du workflow correspondent à la politique attendue.
+:::
+
+::::
+
+## Une seule identité du livrable {.smaller}
+
+```{mermaid}
+flowchart LR
+  B["Buildx"] --> D["image@digest"]
+  D --> S["Signature"]
+  D --> P["Provenance"]
+  D --> M["SBOM"]
+  D --> V["Scan Trivy"]
+  S --> C["Vérification"]
+  P --> C
+  M --> C
+```
+
+::: {.small}
+**Trivy** est un scanner de sécurité. Il recherche notamment les vulnérabilités
+connues dans les paquets du système et les bibliothèques applicatives présentes
+dans l'image.
+
+Signer `image@digest`, puis demander à Trivy de scanner `latest`, illustre une
+vulnérabilité classique de type **TOCTOU (*Time-of-Check to Time-of-Use*)** :
+une condition de course (*race condition*) entre l'objet vérifié ou signé et
+l'objet réellement inspecté ou déployé. Le tag peut changer entre les deux
+opérations. Propager le même digest supprime cette ambiguïté.
+:::
+
+## Permissions du workflow
+
+Le job de construction reçoit `packages: write` pour publier l'image.
+
+Le job de preuves ajoute uniquement :
+
+- `id-token: write` pour l'identité OIDC ;
+- `attestations: write` pour GitHub Attestations ;
+- `security-events: write` pour le rapport SARIF.
+
+Les jobs de test conservent `contents: read`.
+
+## Vérification locale avec `course.py` {.smaller}
+
+```bash
+python scripts/course.py supply-chain-policy
+```
+
+`course.py` est un orchestrateur Python propre au dépôt. La commande
+`supply-chain-policy` :
+
+- parcourt les fichiers `.github/workflows/*.yml` et exige un SHA complet de
+  40 caractères pour chaque action externe ;
+- parcourt les Dockerfiles et exige `@sha256:` suivi de 64 caractères sur
+  chaque instruction `FROM` ;
+- retourne un code non nul avec le fichier et la ligne en erreur.
+
+La commande `verify` enchaîne tests, linters et politique supply chain. Ce
+contrôle statique ne contacte ni GitHub ni le registre et ne vérifie pas les
+signatures : ces validations restent dans la CI.
+
+## TP 02 — contrat de sortie
+
+À partir de `checkpoint/01-ci` :
+
+- remplacer les références mutables ;
+- automatiser leurs mises à jour ;
+- produire un SBOM par image ;
+- signer et attester le digest publié ;
+- vérifier les preuves, puis scanner ce même digest.
+
+Résultat de référence : `checkpoint/02-supply-chain`.
+
+## Limites du checkpoint
+
+Le dépôt ne vérifie pas encore les preuves à l'admission Kubernetes.
+
+Les dépendances transitives applicatives ne sont pas verrouillées par hash. Les
+images ne sont pas promues entre plusieurs environnements.
+
+Les prochains modules traiteront l'intégration des services, la persistance et
+les déploiements locaux.
+
+## Références
+
+- GitHub Docs, épinglage des actions, Dependabot, OIDC et Artifact attestations
+- Sigstore Docs, keyless signing et vérification Cosign
+- OCI Image Specification et SPDX Specification
+- SLSA, provenance model
+- Trivy, vulnerability scanner ; MITRE CWE-367, TOCTOU
+- OpenSSF Scorecard, pinning des dépendances

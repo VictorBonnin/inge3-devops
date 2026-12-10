@@ -1,0 +1,39 @@
+project:
+  type: website
+  output-dir: _site
+
+website:
+  title: "Rental DevOps"
+  navbar:
+    left:
+      - href: index.qmd
+        text: Accueil
+      - href: slides/01-ci.qmd
+        text: Cours 01
+      - href: labs/tp01.qmd
+        text: TP 01
+      - href: slides/02-supply-chain.qmd
+        text: Cours 02
+      - href: labs/tp02.qmd
+        text: TP 02
+      - href: slides/03-inter-services.qmd
+        text: Cours 03
+      - href: labs/tp03.qmd
+        text: TP 03
+      - text: Corrigés
+        menu:
+          - href: solutions/checkpoint-02.qmd
+            text: Checkpoint 02
+          - href: solutions/checkpoint-03.qmd
+            text: Checkpoint 03
+
+lang: fr
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-copy: true
+
+execute:
+  freeze: auto
