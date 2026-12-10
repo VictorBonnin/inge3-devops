@@ -1,0 +1,50 @@
+# Alerts of the EDA Lab 07 clinic. Thresholds assume the demo volume and
+# must be tuned from observed baselines.
+groups:
+  - name: event-path
+    rules:
+      - alert: OutboxPublicationLagging
+        expr: max by (application) (outbox_oldest_unpublished_age_seconds) > 60
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.application }}: an outbox row waits for more than 60 s"
+          runbook: rendus/lab07-securite-observabilite.qmd#runbook
+      - alert: OutboxRowsFailed
+        expr: max by (application) (outbox_events{status="FAILED"}) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.application }}: outbox rows exhausted their attempts"
+      - alert: QueueBacklogGrowing
+        expr: max by (queue) (rabbitmq_queue_messages_ready{queue!~".*\\.(dlq|retry)$"}) > 100
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "Queue {{ $labels.queue }} keeps more than 100 ready messages"
+      - alert: RetryRateHigh
+        expr: sum by (application, consumer) (rate(events_failures_total{disposition="retry"}[5m])) > 0.2
+        for: 5m
+        labels:
+          severity: warn
+        annotations:
+          summary: "{{ $labels.consumer }} retries more than one message every 5 s"
+      - alert: DeadLettersPresent
+        expr: max by (queue) (rabbitmq_queue_messages{queue=~".*\\.dlq$"}) > 0
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Dead letters waiting in {{ $labels.queue }}"
+          runbook: rendus/lab03-garanties-reprise.qmd#runbook-dlq
+      - alert: ConsumerLagSloBreach
+        expr: >-
+          histogram_quantile(0.95, sum by (le, consumer) (rate(events_lag_seconds_bucket[10m]))) > 10
+        for: 10m
+        labels:
+          severity: warn
+        annotations:
+          summary: "p95 delay between a fact and its reaction exceeds 10 s for {{ $labels.consumer }}"

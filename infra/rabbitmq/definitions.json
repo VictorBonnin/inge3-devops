@@ -1,0 +1,235 @@
+{
+  "rabbit_version": "4.1.0",
+  "vhosts": [
+    {
+      "name": "/"
+    }
+  ],
+  "exchanges": [
+    {
+      "name": "rental.events",
+      "vhost": "/",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "insurance.events",
+      "vhost": "/",
+      "type": "topic",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "events.retry",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    },
+    {
+      "name": "events.dead-letter",
+      "vhost": "/",
+      "type": "direct",
+      "durable": true,
+      "auto_delete": false,
+      "internal": false,
+      "arguments": {}
+    }
+  ],
+  "queues": [
+    {
+      "name": "insurance-service.rental-events",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic",
+        "x-dead-letter-exchange": "events.retry",
+        "x-dead-letter-routing-key": "insurance-service.rental-events"
+      }
+    },
+    {
+      "name": "insurance-service.rental-events.retry",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic",
+        "x-message-ttl": 5000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "insurance-service.rental-events"
+      }
+    },
+    {
+      "name": "insurance-service.rental-events.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic"
+      }
+    },
+    {
+      "name": "rental-query.events",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic",
+        "x-dead-letter-exchange": "events.retry",
+        "x-dead-letter-routing-key": "rental-query.events"
+      }
+    },
+    {
+      "name": "rental-query.events.retry",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic",
+        "x-message-ttl": 5000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "rental-query.events"
+      }
+    },
+    {
+      "name": "rental-query.events.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic"
+      }
+    },
+    {
+      "name": "pricing-service.rental-events",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic",
+        "x-dead-letter-exchange": "events.retry",
+        "x-dead-letter-routing-key": "pricing-service.rental-events"
+      }
+    },
+    {
+      "name": "pricing-service.rental-events.retry",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic",
+        "x-message-ttl": 5000,
+        "x-dead-letter-exchange": "",
+        "x-dead-letter-routing-key": "pricing-service.rental-events"
+      }
+    },
+    {
+      "name": "pricing-service.rental-events.dlq",
+      "vhost": "/",
+      "durable": true,
+      "auto_delete": false,
+      "arguments": {
+        "x-queue-type": "classic"
+      }
+    }
+  ],
+  "bindings": [
+    {
+      "source": "rental.events",
+      "vhost": "/",
+      "destination": "insurance-service.rental-events",
+      "destination_type": "queue",
+      "routing_key": "rental.confirmed.v2",
+      "arguments": {}
+    },
+    {
+      "source": "events.retry",
+      "vhost": "/",
+      "destination": "insurance-service.rental-events.retry",
+      "destination_type": "queue",
+      "routing_key": "insurance-service.rental-events",
+      "arguments": {}
+    },
+    {
+      "source": "events.dead-letter",
+      "vhost": "/",
+      "destination": "insurance-service.rental-events.dlq",
+      "destination_type": "queue",
+      "routing_key": "insurance-service.rental-events",
+      "arguments": {}
+    },
+    {
+      "source": "rental.events",
+      "vhost": "/",
+      "destination": "rental-query.events",
+      "destination_type": "queue",
+      "routing_key": "rental.confirmed.v1",
+      "arguments": {}
+    },
+    {
+      "source": "insurance.events",
+      "vhost": "/",
+      "destination": "rental-query.events",
+      "destination_type": "queue",
+      "routing_key": "insurance.offer-proposed.v1",
+      "arguments": {}
+    },
+    {
+      "source": "insurance.events",
+      "vhost": "/",
+      "destination": "rental-query.events",
+      "destination_type": "queue",
+      "routing_key": "insurance.offer-accepted.v1",
+      "arguments": {}
+    },
+    {
+      "source": "events.retry",
+      "vhost": "/",
+      "destination": "rental-query.events.retry",
+      "destination_type": "queue",
+      "routing_key": "rental-query.events",
+      "arguments": {}
+    },
+    {
+      "source": "events.dead-letter",
+      "vhost": "/",
+      "destination": "rental-query.events.dlq",
+      "destination_type": "queue",
+      "routing_key": "rental-query.events",
+      "arguments": {}
+    },
+    {
+      "source": "rental.events",
+      "vhost": "/",
+      "destination": "pricing-service.rental-events",
+      "destination_type": "queue",
+      "routing_key": "rental.confirmed.v2",
+      "arguments": {}
+    },
+    {
+      "source": "events.retry",
+      "vhost": "/",
+      "destination": "pricing-service.rental-events.retry",
+      "destination_type": "queue",
+      "routing_key": "pricing-service.rental-events",
+      "arguments": {}
+    },
+    {
+      "source": "events.dead-letter",
+      "vhost": "/",
+      "destination": "pricing-service.rental-events.dlq",
+      "destination_type": "queue",
+      "routing_key": "pricing-service.rental-events",
+      "arguments": {}
+    }
+  ],
+  "policies": []
+}

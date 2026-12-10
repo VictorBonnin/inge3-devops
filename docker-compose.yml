@@ -1,17 +1,95 @@
+# Rental platform: 3 microservices + MongoDB, Redis and RabbitMQ.
+#   docker compose up --build --detach --wait            (RabbitMQ transport)
+#   EVENTS_TRANSPORT=redis-lists docker compose up ...   (Redis Lists baseline)
+#   docker compose --profile observability up -d prometheus
+# Infrastructure images are pinned by digest like the application base images.
+
+x-java-healthcheck: &java-healthcheck
+  interval: 5s
+  timeout: 3s
+  retries: 30
+  start_period: 20s
+
 services:
-  car-rental-service:
-    build:
-      context: ./apps/car-rental-service
+  mongodb:
+    image: mongo:8.0@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6
+    hostname: mongodb
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
     ports:
-      - "8080:8080"
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      # Initiates the single-node replica set on first boot (transactions need
+      # a replica set) and reports healthy only once a writable primary exists.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - >-
+          try { rs.status() } catch (e) {
+          rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongodb:27017'}]}) };
+          quit(db.hello().isWritablePrimary ? 0 : 1)
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 10s
+    networks:
+      - rental-network
+
+  redis:
+    image: redis:7.2-alpine@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335
+    # AOF (fsync every second) bounds the loss window to about one second.
+    # volatile-lru only evicts keys with a TTL (cache, dedup markers): event
+    # Lists have no TTL and can never be evicted silently.
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - volatile-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks:
+      - rental-network
+
+  rabbitmq:
+    image: rabbitmq:4.1-management@sha256:8544248931ca3c51b79ca06378b4124b567541e700f69ee257f649d53d42eb9b
+    hostname: rabbitmq
+    entrypoint: ["sh", "/usr/local/bin/init-users.sh"]
     environment:
-      SPRING_APPLICATION_NAME: car-rental-service
-      PRICING_SERVICE_URL: http://pricing-service:8000
-      PRICING_SERVICE_CONNECT_TIMEOUT: 2s
-      PRICING_SERVICE_READ_TIMEOUT: 3s
-    depends_on:
-      pricing-service:
-        condition: service_healthy
+      RABBITMQ_ADMIN_USER: ${RABBITMQ_ADMIN_USER:-ops-admin}
+      RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD:-ops-admin-dev}
+      CAR_RENTAL_AMQP_PASSWORD: ${CAR_RENTAL_AMQP_PASSWORD:-car-rental-dev}
+      INSURANCE_AMQP_PASSWORD: ${INSURANCE_AMQP_PASSWORD:-insurance-dev}
+      PRICING_AMQP_PASSWORD: ${PRICING_AMQP_PASSWORD:-pricing-dev}
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+      - "15692:15692"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+      - ./infra/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./infra/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./infra/rabbitmq/init-users.sh:/usr/local/bin/init-users.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/rabbitmq-users-ready && rabbitmq-diagnostics -q check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 15s
     networks:
       - rental-network
 
@@ -20,6 +98,16 @@ services:
       context: ./apps/pricing-service
     ports:
       - "8000:8000"
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      QUOTE_CACHE_TTL_SECONDS: "300"
+      EVENTS_ENABLED: "true"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USERNAME: pricing-service
+      RABBITMQ_PASSWORD: ${PRICING_AMQP_PASSWORD:-pricing-dev}
+    depends_on:
+      redis:
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -34,6 +122,89 @@ services:
       start_period: 5s
     networks:
       - rental-network
+
+  car-rental-service:
+    build:
+      context: ./apps/car-rental-service
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_APPLICATION_NAME: car-rental-service
+      # Short JVM DNS cache: a restarted dependency (new container IP) is
+      # reachable again within seconds instead of the 30 s default.
+      JAVA_TOOL_OPTIONS: -Dsun.net.inetaddr.ttl=5 -Dsun.net.inetaddr.negative.ttl=1
+      PRICING_SERVICE_URL: http://pricing-service:8000
+      PRICING_SERVICE_CONNECT_TIMEOUT: 2s
+      PRICING_SERVICE_READ_TIMEOUT: 3s
+      MONGODB_URI: mongodb://mongodb:27017/rental?replicaSet=rs0&serverSelectionTimeoutMS=5000
+      EVENTS_TRANSPORT: ${EVENTS_TRANSPORT:-rabbitmq}
+      EVENTS_RENTAL_CONFIRMED_VERSIONS: ${EVENTS_RENTAL_CONFIRMED_VERSIONS:-1,2}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USERNAME: car-rental-service
+      RABBITMQ_PASSWORD: ${CAR_RENTAL_AMQP_PASSWORD:-car-rental-dev}
+      REDIS_HOST: redis
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-local-dev-only}
+    depends_on:
+      pricing-service:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      <<: *java-healthcheck
+    networks:
+      - rental-network
+
+  insurance-service:
+    build:
+      context: ./apps/insurance-service
+    ports:
+      - "8081:8081"
+    environment:
+      SPRING_APPLICATION_NAME: insurance-service
+      JAVA_TOOL_OPTIONS: -Dsun.net.inetaddr.ttl=5 -Dsun.net.inetaddr.negative.ttl=1
+      MONGODB_URI: mongodb://mongodb:27017/insurance?replicaSet=rs0&serverSelectionTimeoutMS=5000
+      EVENTS_TRANSPORT: ${EVENTS_TRANSPORT:-rabbitmq}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_USERNAME: insurance-service
+      RABBITMQ_PASSWORD: ${INSURANCE_AMQP_PASSWORD:-insurance-dev}
+      REDIS_HOST: redis
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-local-dev-only}
+      # Teaching-only: rentals RENT-FLAKY-* fail twice then succeed, RENT-POISON-* always fail.
+      FAILURE_INJECTION_TRANSIENT_PREFIX: ${FAILURE_INJECTION_TRANSIENT_PREFIX-RENT-FLAKY-}
+      FAILURE_INJECTION_PERSISTENT_PREFIX: ${FAILURE_INJECTION_PERSISTENT_PREFIX-RENT-POISON-}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/health"]
+      <<: *java-healthcheck
+    networks:
+      - rental-network
+
+  prometheus:
+    image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    profiles: ["observability"]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+    networks:
+      - rental-network
+
+volumes:
+  mongo-data:
+  redis-data:
+  rabbitmq-data:
 
 networks:
   rental-network:
