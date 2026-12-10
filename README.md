@@ -1,148 +1,139 @@
-# Rental DevOps — checkpoint 03
+# Rental DevOps — projet EDA et NoSQL
 
-Ce monorepo est le socle d'une formation DevOps pratique destinée à des
-étudiants de master. Le checkpoint 03 conserve les garanties de supply chain et
-ajoute une communication HTTP vérifiée entre les services Java et Python.
+Ce monorepo part du checkpoint 03 du cours DevOps (`charroux/rental`). Il y
+ajoute les labs du cours **Event-Driven Architecture** et les fonctionnalités du
+cours **NoSQL** : trois microservices qui collaborent par des faits publiés,
+avec MongoDB, Redis et RabbitMQ.
 
-## Architecture actuelle
+Les rendus des labs (un fichier Quarto par lab) sont dans [`rendus/`](rendus/index.qmd).
 
-| Service | Technologie | Port | Responsabilité |
-|---|---|---:|---|
-| `car-rental-service` | Java 17, Spring Boot, Gradle | 8080 | Gestion en mémoire et agrégation des devis |
-| `pricing-service` | Python 3.12, FastAPI | 8000 | Calcul des tarifs appelé par le service Java |
+## Architecture
 
-Les deux services partagent un réseau Docker. Le service Java résout
-`pricing-service` par le DNS Compose et lui demande les devis.
+| Service | Technologie | Port | Responsabilité | Stockage |
+|---|---|---:|---|---|
+| `car-rental-service` | Java 17, Spring Boot 3.4, Gradle | 8080 | Catalogue, réservations, producteur de `RentalConfirmed` (outbox) | MongoDB `rental` |
+| `insurance-service` | Java 17, Spring Boot 3.4, Gradle | 8081 | Offres d'assurance (agrégat), projection CQRS `rental_views`, DLQ et rejeu | MongoDB `insurance` |
+| `pricing-service` | Python 3.12, FastAPI | 8000 | Tarifs (appel synchrone), cache Redis, classement de la demande (abonné RabbitMQ) | Redis |
+
+| Infrastructure | Rôle |
+|---|---|
+| MongoDB 8 (replica set `rs0`) | Agrégats, outbox transactionnel, projection |
+| RabbitMQ 4.1 | Courtier cible : exchanges `topic`, files durables, retry TTL, DLQ (`infra/rabbitmq/`) |
+| Redis 7.2 | Cache, compteurs, Sorted Set, transport de référence par Redis Lists |
+| Prometheus (profil `observability`) | Métriques et règles d'alerte (`infra/observability/`) |
+
+```text
+client ─HTTP─▶ car-rental ─HTTP (synchrone)─▶ pricing ─▶ Redis
+                  │ transaction MongoDB {rental + outbox}
+                  ▼ relais (confirm)
+            RabbitMQ rental.events ──▶ insurance-service.rental-events ─▶ insurance (offre)
+                                  ├──▶ rental-query.events ◀── insurance.events (offre proposée/acceptée)
+                                  └──▶ pricing-service.rental-events ─▶ pricing (demande)
+```
+
+Les contrats d'événements versionnés (JSON Schema) sont dans
+[`contracts/events`](contracts/events) : `RentalConfirmed` V1 et V2,
+`InsuranceOfferProposed` V1 et `InsuranceOfferAccepted` V1.
 
 ## Prérequis
 
 - Git ;
-- JDK 17 ou supérieur ;
-- Python 3.12 ou une version compatible ;
-- Docker avec Docker Compose.
-
-Vérification rapide :
+- Docker avec Docker Compose ;
+- Python 3.12 ;
+- JDK 17 ou 21 pour lancer Gradle sur le poste. Gradle 8.14 ne s'exécute pas
+  sur un JDK 25 : sans JDK 17/21, définir `COURSE_GRADLE_DOCKER=1` pour
+  exécuter Gradle dans l'image `gradle:8.14-jdk17` épinglée.
 
 ```bash
 python scripts/course.py prerequisites
 ```
 
-## Installation des dépendances Python
-
-```bash
-cd apps/pricing-service
-python -m venv .venv
-```
-
-Activation sous Linux ou macOS :
-
-```bash
-source .venv/bin/activate
-```
-
-Activation sous PowerShell :
-
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
-Puis :
-
-```bash
-python -m pip install -r requirements-dev.txt
-cd ../..
-```
-
 ## Vérification locale
 
-Depuis la racine :
-
 ```bash
-python scripts/course.py verify
+cd apps/pricing-service && python -m venv .venv && . .venv/bin/activate   # PowerShell : .venv\Scripts\Activate.ps1
+python -m pip install -r requirements-dev.txt && cd ../..
+python scripts/course.py verify                 # tests + lint des 3 services + politique supply chain
+COURSE_GRADLE_DOCKER=1 python scripts/course.py test-java   # Gradle dans Docker
 ```
-
-Cette commande exécute les tests Gradle et Pytest, Checkstyle, Ruff, puis la
-politique locale de chaîne logicielle.
-Pour diagnostiquer une étape séparément, utiliser `test`, `lint`,
-`test-java`, `test-python`, `lint-java`, `lint-python` ou
-`supply-chain-policy`.
-
-## Intégration continue
-
-Chaque pull request vers `main` déclenche neuf contrôles lisibles :
-
-- tests, qualité et construction de l'image pour le service Java ;
-- tests, qualité et construction de l'image pour le service Python ;
-- détection de secrets sur l'historique Git ;
-- revue des dépendances ajoutées ou mises à jour ;
-- intégration des deux services dans Docker Compose.
-
-Les rapports de tests et de qualité sont conservés sept jours comme artefacts
-GitHub Actions. Sur `main`, chaque image est publiée par digest dans GHCR, signée
-avec Cosign, accompagnée d'un SBOM SPDX et de deux attestations GitHub, puis
-analysée avec Trivy. Les workflows vérifient leurs propres preuves avant de se
-terminer.
 
 ## Exécution avec Docker Compose
 
 ```bash
-python scripts/course.py compose-up
-python scripts/course.py integration
+python scripts/course.py compose-up      # docker compose up --build --detach --wait
+python scripts/course.py integration     # contrat HTTP + chemin événementiel de bout en bout
+python scripts/course.py resilience      # RabbitMQ arrêté : réservation acceptée, fait livré au retour
+python scripts/course.py compose-test    # tout, y compris l'arrêt volontaire de pricing (503)
+python scripts/course.py compose-down
+```
+
+Variantes :
+
+```bash
+EVENTS_TRANSPORT=redis-lists docker compose up -d car-rental-service insurance-service   # référence Redis Lists
+EVENTS_RENTAL_CONFIRMED_VERSIONS=2 docker compose up -d car-rental-service              # retrait de V1
+docker compose --profile observability up -d prometheus                                  # http://localhost:9090
 ```
 
 Endpoints utiles :
 
 ```text
-GET  http://localhost:8080/health
-GET  http://localhost:8080/cars
-GET  http://localhost:8080/cars/ABC123/quote?days=3
-GET  http://localhost:8000/health
-POST http://localhost:8000/quotes
-GET  http://localhost:8000/docs
+POST http://localhost:8080/rentals                       {"customerId","plateNumber","days","options"}
+GET  http://localhost:8080/rentals/{rentalId}
+GET  http://localhost:8080/rentals?customerId=…&status=ACTIVE
+POST http://localhost:8080/rentals/{rentalId}/return
+GET  http://localhost:8080/rentals/stats/by-category
+GET  http://localhost:8080/cars | /cars/ABC123/quote?days=3
+GET  http://localhost:8081/insurance/offers/{rentalId}
+POST http://localhost:8081/insurance/offers/{rentalId}/accept
+GET  http://localhost:8081/rental-views/{rentalId}
+GET  http://localhost:8000/stats/quotes | /stats/demand
+GET  http://localhost:{8080,8081}/actuator/prometheus
+GET  http://localhost:8080/admin/outbox                  (en-tête X-Admin-Token)
+GET  http://localhost:8081/admin/dead-letters/{insurance|rental-query}
+POST http://localhost:8081/admin/dead-letters/{consumer}/replay?limit=1
+POST http://localhost:8081/admin/rental-views/rebuild
+http://localhost:15672                                   (RabbitMQ, ops-admin / ops-admin-dev)
 ```
 
-Arrêt :
+Les identifiants par défaut (`local-dev-only`, `*-dev`) sont **réservés au
+développement**. Ils se remplacent par variables d'environnement (voir
+`docker-compose.yml`). Les rentals `RENT-FLAKY-*` et `RENT-POISON-*`
+déclenchent une injection de panne pédagogique dans insurance-service :
+mettre `FAILURE_INJECTION_TRANSIENT_PREFIX=` et
+`FAILURE_INJECTION_PERSISTENT_PREFIX=` pour la désactiver.
 
-```bash
-python scripts/course.py compose-down
-```
+## Intégration continue
+
+- `ci-car-rental.yml`, `ci-insurance.yml`, `ci-pricing.yml` : tests, qualité,
+  image ; sur `main`, publication GHCR par digest, signature Cosign, SBOM,
+  attestations et Trivy. Ils se déclenchent aussi sur `contracts/**` (tests de
+  contrat).
+- `ci-integration.yml` : la plateforme complète dans Compose, `integration`,
+  `resilience`, puis le mode dégradé (pricing arrêté).
+- `ci-security.yml` et `ci-dependencies.yml` : Gitleaks et revue des
+  dépendances.
 
 ## Organisation
 
 ```text
-apps/                 Services applicatifs
-archive/              Notes historiques conservées
-course/               Présentation Quarto et travaux pratiques
-docs/                 État de référence et checkpoints
-infra/                Future infrastructure de test
-scripts/              Commandes portables du cours
-tests/                Tests d'intégration du graphe de services
-.github/workflows/     Pipelines CI par service et sécurité du dépôt
+apps/                 Les trois microservices
+contracts/events/     Contrats d'événements versionnés (JSON Schema + exemples)
+infra/rabbitmq/       Topologie (definitions.json), configuration, identités par service
+infra/observability/  Prometheus et règles d'alerte
+rendus/               Rendus Quarto des labs EDA (01 à 08) et des fonctionnalités NoSQL
+course/               Supports Quarto du cours DevOps d'origine
+docs/                 État de référence et checkpoints du cours d'origine
+scripts/course.py     Commandes portables (tests, Compose, intégration, résilience)
+tests/integration/    Tests boîte noire du graphe de services
 ```
 
-Test complet, y compris l'arrêt volontaire du service Python :
+Rendre les rapports : `cd rendus && quarto render` (ou `quarto preview`).
 
-```bash
-python scripts/course.py compose-test
-```
+## Limites connues
 
-## Limites intentionnelles du checkpoint
-
-- stockage Java uniquement en mémoire ;
-- aucune base PostgreSQL ni migration ;
-- aucun volume applicatif ;
-- aucun manifeste Kubernetes ou cluster Kind ;
-- dépendances transitives applicatives non verrouillées par hash ;
-- aucune vérification de signature à l'admission Kubernetes.
-
-Voir [la fiche du checkpoint](docs/CHECKPOINT-03.md), le
-[support de cours](course/slides/03-inter-services.qmd) et le
-[TP 03](course/labs/tp03.qmd).
-
-Le point de départ étudiant reste disponible sous le tag
-`checkpoint/00-starter`. Les deux premières étapes validées sont publiées sous
-`checkpoint/01-ci` et `checkpoint/02-supply-chain`. Le tag
-`checkpoint/03-inter-services` sera créé après validation de ce checkpoint.
-
-L'état historique antérieur à la refonte reste disponible sous le tag
-`legacy/v1-microservices`.
+- Un seul nœud RabbitMQ et MongoDB (pas de files quorum, pas de réplication réelle).
+- Pas de TLS entre services ni vers le courtier ; API métier non authentifiée.
+- Catalogue de voitures en mémoire (la disponibilité est reconstruite depuis MongoDB au démarrage).
+- Kafka (lab 08) est seulement conçu, conformément à l'énoncé.
+- Aucun manifeste Kubernetes (hors périmètre de ce checkpoint).
