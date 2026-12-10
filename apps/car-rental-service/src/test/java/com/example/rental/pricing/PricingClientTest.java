@@ -64,4 +64,28 @@ class PricingClientTest {
                 () -> client.createQuote("economy", 3));
         server.verify();
     }
+
+    @Test
+    void mapsJdkClientTimeoutCancellationToServiceUnavailable() {
+        server.expect(requestTo("http://pricing-service:8000/quotes"))
+                .andRespond(request -> {
+                    throw new java.util.concurrent.CancellationException();
+                });
+
+        assertThrows(
+                PricingServiceUnavailableException.class,
+                () -> client.createQuote("economy", 3));
+    }
+
+    @Test
+    void mapsUnknownHostToServiceUnavailable() {
+        server.expect(requestTo("http://pricing-service:8000/quotes"))
+                .andRespond(request -> {
+                    throw new java.nio.channels.UnresolvedAddressException();
+                });
+
+        assertThrows(
+                PricingServiceUnavailableException.class,
+                () -> client.createQuote("economy", 3));
+    }
 }

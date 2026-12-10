@@ -9,6 +9,8 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
+import com.example.rental.observability.CorrelationId;
+
 @Configuration
 public class PricingClientConfiguration {
 
@@ -28,6 +30,14 @@ public class PricingClientConfiguration {
         return builder
                 .baseUrl(baseUrl)
                 .requestFactory(requestFactory)
+                // Propagate the caller's correlation identifier across the HTTP hop.
+                .requestInterceptor((request, body, execution) -> {
+                    String correlationId = CorrelationId.current();
+                    if (correlationId != null) {
+                        request.getHeaders().set(CorrelationId.HEADER, correlationId);
+                    }
+                    return execution.execute(request, body);
+                })
                 .build();
     }
 }
