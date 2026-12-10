@@ -1,0 +1,283 @@
+---
+title: "Lab 03 — Analyse des garanties et de la reprise"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif
+
+Construire, frontière par frontière, la carte des garanties du chemin
+événementiel `car-rental-service → insurance-service`, puis prouver chaque
+affirmation par une expérience de panne.
+
+## Ce qui a été implémenté
+
+| Mécanisme | Fichier |
+|---|---|
+| Transaction locale « location + outbox » | `car-rental-service/.../booking/RentalWriter.java` |
+| Relais avec bail (lease), backoff exponentiel et état `FAILED` | `.../events/OutboxStore.java`, `OutboxRelay.java` |
+| Confirmation de publication + message non routable = échec | `.../events/RabbitEventPublisher.java` |
+| Politique de livraison (ack, retry, DLQ, panne de dépendance) | `insurance-service/.../messaging/rabbit/RabbitDeliveryHandler.java` |
+| Protocole Redis `ready` → `processing` → `LREM`, reprise, DLQ Lua | `.../messaging/redis/RedisListWorker.java` |
+| Idempotence durable | index uniques `ux_offers_source_event_id`, `ux_offers_rental_id`, archive `_id = eventId` |
+| Injection de pannes déterministe | `.../insurance/FailureInjection.java` (`RENT-FLAKY-*`, `RENT-POISON-*`) |
+| Inspection et rejeu des lettres mortes | `GET/POST /admin/dead-letters/{consumer}[/replay]` |
+
+## 1. Tracer les frontières
+
+```{mermaid}
+sequenceDiagram
+  autonumber
+  participant API as POST /rentals
+  participant DB as MongoDB rental
+  participant RL as Relais outbox
+  participant MQ as RabbitMQ
+  participant C as insurance-service
+  participant IDB as MongoDB insurance
+  API->>DB: TX1 {rental, outbox v1, outbox v2} — commit
+  RL->>DB: claim (findAndModify, bail 30 s)
+  RL->>MQ: publish persistant, mandatory
+  MQ-->>RL: confirm (ack) / return
+  RL->>DB: PUBLISHED
+  MQ->>C: deliver (prefetch 10, ack manuel)
+  C->>IDB: TX2 {offer, outbox Proposed} — commit
+  C->>MQ: basicAck
+```
+
+| Frontière | Mécanisme | Garantie | Fenêtre restante |
+|---|---|---|---|
+| Requête → base (TX1) | Transaction multi-documents | Location et faits à publier : tout ou rien | Commit réussi mais réponse perdue : le client réessaie avec le même `rentalId` → `409` |
+| Outbox → courtier | Relais, confirm, `mandatory` | **Au moins une fois** | Crash entre le confirm et `PUBLISHED` → republication (doublon) |
+| Routage | Exchange `topic` durable, files durables, messages persistants | Le confirm arrive après stockage dans **toutes** les files liées | Clé non liée → message retourné → nouvelle tentative, puis `FAILED` |
+| Courtier → consommateur | Ack manuel | **Au moins une fois** | Message non acquitté redélivré si le canal tombe |
+| Commit local (TX2) | Transaction + index uniques | **Un seul effet métier par `eventId`** | Hors transaction : l'offre devient visible avant l'ack |
+| Acquittement | `basicAck` après le commit | Ack perdu → redélivrance → `DUPLICATE` | Aucune perte, seulement du travail répété |
+
+## 2-3. Matrice des défaillances, preuves et responsables de la reprise
+
+| Cas | Comportement implémenté | Preuve observable | Responsable de la reprise |
+|---|---|---|---|
+| **Courtier indisponible** (RabbitMQ arrêté) | Réservation acceptée (`201`), ligne d'outbox `PENDING`, nouvelles tentatives à 2, 4, 8… s (max 60 s) | `course.py resilience` : `attempt 1/2 failed … Connection refused`, puis `Published … (attempt 3)` | Automatique (relais). Opérateur si `FAILED` (alerte `OutboxRowsFailed`) |
+| **Redis indisponible** (mode `redis-lists`) | Publication en échec → outbox `PENDING`. Consommateur en pause, travail conservé dans `processing` | Logs `Redis consumer … paused` | Automatique au retour de Redis (reprise de `processing`) |
+| **JSON malformé** | `PermanentEventException(MALFORMED_JSON)` → DLQ **sans retry** → ack | Test d'intégration `poison` + alerte `DeadLettersPresent` | Producteur (bug) puis opérateur (purge après analyse) |
+| **Échec transitoire** (`RENT-FLAKY-*`) | `basicReject` → `events.retry` → TTL 5 s → retour en file. Succès à la 3ᵉ tentative | Logs `Attempt 1/4`, `2/4`, puis `APPLIED` (ci-dessous) | Automatique |
+| **Échec persistant** (`RENT-POISON-*`) | 4 tentatives, puis DLQ `MAX_ATTEMPTS_EXCEEDED` | DLQ inspectée via l'API d'exploitation | Équipe Insurance (correctif) puis rejeu |
+| **Livraison en double** | Index uniques → `DUPLICATE` → ack | 2 redélivrances, 1 document | Aucun (idempotence) |
+| **Base indisponible** (MongoDB arrêté) | `nack(requeue=true)` après une pause de 2 s, **sans consommer de tentative**. Pas de DLQ | 4 remises en file, puis `APPLIED` au retour | Automatique |
+| **Échec d'acquittement** | Commit fait, ack perdu (canal fermé) → redélivrance → `DUPLICATE` → ack | Même chemin que le doublon | Automatique |
+
+### Preuve — échec transitoire puis succès (retry différé de 5 s)
+
+```text
+$ curl -X POST localhost:8080/rentals -d {"rentalId":"RENT-FLAKY-0001","customerId":"CUST-LAB03","plateNumber":"XYZ789","days":2}
+201
+09:32:21.666 WARN Attempt 1/4 failed, delivery sent to the retry queue: …InjectedFailureException: Injected transient failure 1/2 for RENT-FLAKY-0001
+09:32:21.668 INFO [event=fd330518-…] rental-query RentalConfirmed v1 -> APPLIED via rabbitmq
+09:32:26.680 WARN Attempt 2/4 failed, delivery sent to the retry queue: …Injected transient failure 2/2 for RENT-FLAKY-0001
+09:32:31.711 INFO [event=fd330518-…] insurance-service RentalConfirmed v2 -> APPLIED via rabbitmq
+```
+
+Les tentatives sont espacées de 5 s (TTL de `insurance-service.rental-events.retry`).
+Pendant ce temps, l'abonnement `rental-query` a déjà appliqué le fait : un
+consommateur en difficulté ne bloque pas les autres.
+
+### Preuve — échec persistant → DLQ
+
+```text
+09:32:38.318 WARN Attempt 1/4 failed … Injected persistent failure for RENT-POISON-0001
+09:32:38.319 INFO rental-query RentalConfirmed v1 -> APPLIED via rabbitmq
+09:32:43.323 WARN Attempt 2/4 failed …
+09:32:48.327 WARN Attempt 3/4 failed …
+09:32:53.335 ERROR Message moved to insurance-service.rental-events.dlq (MAX_ATTEMPTS_EXCEEDED): …
+$ curl -s -o /dev/null -w '%{http_code}' localhost:8081/insurance/offers/RENT-POISON-0001
+404
+$ curl -s localhost:8081/rental-views/RENT-POISON-0001   # l'autre abonnement n'est pas bloqué
+{"rentalId":"RENT-POISON-0001",…,"rentalStatus":"CONFIRMED","insuranceStatus":"NONE",…}
+```
+
+### Preuve — MongoDB indisponible
+
+```text
+$ docker compose stop mongodb
+$ curl -u ops-admin:… -X POST …/amq.default/publish   # fait RENT-MANUAL-0001 publié pendant la panne
+{"routed":true}
+$ curl -s -w " %{http_code}\n" localhost:8080/cars/ABC123                 # catalogue : OK
+{"plate":"ABC123","brand":"Toyota","category":"economy","rented":false} 200
+$ curl -s -w " %{http_code}\n" localhost:8000/quotes -d {"category":"premium","days":2}   # pricing : OK
+{"category":"premium","days":2,"daily_rate":100.0,"total":200.0,"currency":"EUR"} 200
+$ curl -s -w " %{http_code}\n" -X POST localhost:8080/rentals …           # réservation : 503 explicite
+{"error":"Rental storage is unavailable, retry later"} 503
+09:33:45.683 WARN Dependency unavailable, delivery requeued without using an attempt: Timed out while waiting for a server …
+09:33:52.687 WARN Dependency unavailable, delivery requeued without using an attempt: …
+09:33:59.691 WARN Dependency unavailable, delivery requeued without using an attempt: …
+(… 4 remises en file au total, aucune tentative métier consommée)
+$ docker compose start mongodb
+09:34:22.734 INFO [corr=lab03-mongo-outage] insurance-service RentalConfirmed v2 -> APPLIED via rabbitmq
+$ curl -s localhost:8081/actuator/prometheus | grep events_failures_total
+events_failures_total{consumer="insurance-service",disposition="dead_letter",reason="MAX_ATTEMPTS_EXCEEDED"} 1.0
+events_failures_total{consumer="insurance-service",disposition="requeued",reason="DEPENDENCY_UNAVAILABLE"} 6.0
+events_failures_total{consumer="insurance-service",disposition="retry",reason="InjectedFailureException"} 5.0
+```
+
+Une panne de dépendance n'est pas la faute du message. La traiter comme un
+échec métier enverrait tout le trafic en DLQ au bout de 15 s de panne. La
+politique choisie (pause, puis remise en file) applique une contre-pression
+naturelle : le consommateur ne prend rien de plus tant que MongoDB ne répond
+pas.
+
+## 4. Rejouer une enveloppe : l'effet métier reste unique
+
+```text
+$ curl -u ops-admin:… -X POST localhost:15672/api/exchanges/%2F/amq.default/publish -d @republish.json   # payload V2 identique, x2
+{"routed":true}
+{"routed":true}
+09:33:20.876 INFO [event=fd330518-06a1-4943-96f6-b8e42ec00ac3] insurance-service RentalConfirmed v2 -> DUPLICATE via rabbitmq
+09:33:20.982 INFO [event=fd330518-06a1-4943-96f6-b8e42ec00ac3] insurance-service RentalConfirmed v2 -> DUPLICATE via rabbitmq
+$ mongosh insurance --eval db.insurance_offers.countDocuments({rental_id:"RENT-FLAKY-0001"})
+1
+$ curl -s localhost:8081/actuator/prometheus | grep events_consumed_total
+events_consumed_total{consumer="insurance-service",outcome="applied",…,version="2"} 2.0
+events_consumed_total{consumer="insurance-service",outcome="duplicate",…,version="2"} 2.0
+```
+
+Le même test existe sur le transport Redis (lab 02, partie D.C) et en tests
+unitaires (`knownFactIsNotInsertedTwice`,
+`handlerTurnsAConcurrentDuplicateIntoAnAcknowledgedDuplicate`).
+
+## 5. Format des lettres mortes
+
+**RabbitMQ** (`<queue>.dlq`) : le corps du message est **le payload d'origine,
+inchangé**, pour pouvoir le rejouer. Le diagnostic est porté par les en-têtes.
+
+```json
+{
+  "messageId": "e47e136d-12e0-4b6b-922a-27fbafc686fd",
+  "type": "RentalConfirmed",
+  "correlationId": "33170702-f167-4c97-8d3e-93db9910094d",
+  "x-failure-reason": "MAX_ATTEMPTS_EXCEEDED",
+  "x-failure-message": "…InjectedFailureException: Injected persistent failure for RENT-POISON-0001",
+  "x-attempts": "4",
+  "x-failed-at": "2026-12-10T09:32:53.331987266Z",
+  "payload": "{\"eventId\":\"e47e136d-…\",\"eventType\":\"RentalConfirmed\",\"eventVersion\":2,…}"
+}
+```
+
+Les en-têtes `x-original-queue` et `x-consumer` sont aussi posés (non affichés
+par l'API).
+
+**Redis Lists** (`events:<consumer>:dead-letter`) : une enveloppe JSON qui
+contient le payload, écrite avec le `LREM` dans le même script Lua.
+
+```json
+{"sourceQueue":"events:insurance-service:processing","consumer":"insurance","reason":"MALFORMED_JSON",
+ "error":"Invalid JSON: Unexpected character ('n' (code 110)): was expecting double-quote to start field name",
+ "attempts":1,"failedAt":"2026-12-10T09:45:51.897572250Z","payload":"{not json"}
+```
+
+Les deux formats portent les mêmes informations : origine, motif, message
+d'erreur, tentatives, date et payload intact. Le payload peut contenir
+`customerId` (donnée personnelle), d'où la protection de l'API d'exploitation
+(lab 07).
+
+## 6. Conception d'un délai de visibilité (Redis, plusieurs instances)
+
+Aujourd'hui, la reprise (`processing` → `ready`) n'est sûre qu'avec **une seule
+instance** : planification et reprise partagent le même thread. Avec plusieurs
+instances, une reprise aveugle volerait le travail d'une instance lente mais
+vivante. Conception proposée :
+
+| Question | Réponse |
+|---|---|
+| Qui possède un événement ? | `HSET events:<c>:owners <fp> <instanceId>` lors de la prise |
+| Quand le traitement a-t-il commencé ? | Score d'un Sorted Set `events:<c>:inflight`, avec **échéance** = début + 60 s |
+| Quand un autre consommateur peut-il le reprendre ? | Quand `ZSCORE <= now`, c'est-à-dire échéance dépassée et non prolongée |
+| Où stocker le nombre de tentatives ? | `HINCRBY events:<c>:attempts <fp> 1` à chaque reprise |
+| Comment protéger un consommateur lent mais actif ? | Il prolonge son échéance (`ZADD XX`) toutes les 20 s. S'il dépasse quand même, son `LREM` tardif renvoie `0` (anomalie journalisée) et l'idempotence absorbe le doublon |
+
+Opérations atomiques (scripts Lua) :
+
+- **Prise** : `LMOVE ready processing LEFT RIGHT` + `ZADD inflight now+60 fp` + `HSET owners fp id` + `HSET payloads fp raw`.
+- **Ack** : `LREM processing 1 raw` + `ZREM inflight fp` + `HDEL owners fp` + `HDEL payloads fp`.
+- **Reprise** (tout faucheur, toutes les 10 s) : pour chaque candidat de
+  `ZRANGEBYSCORE inflight -inf now LIMIT 0 50`, un script vérifie
+  `ZSCORE <= now`, puis `ZREM` (une seule instance gagne la course car `ZREM`
+  renvoie 1), `LREM processing 1 raw`, `LPUSH ready raw`, `HINCRBY attempts`.
+
+On reconstruit ainsi des fonctions de courtier : propriété, échéance, réclamation
+et compteur de livraisons. Redis Streams les fournit nativement
+(`XREADGROUP`, `XPENDING`, `XAUTOCLAIM min-idle-time`). RabbitMQ les fournit par
+la fermeture de canal et le `consumer_timeout`, ce qui justifie la bascule
+vers RabbitMQ (lab 04).
+
+## 7. Runbook : réparation et rejeu des lettres mortes {#runbook-dlq}
+
+1. **Détecter** : l'alerte `DeadLettersPresent` (Prometheus, lab 07) passe à
+   `firing` une minute après l'arrivée d'une lettre morte.
+2. **Inspecter sans détruire** :
+   `curl -H "X-Admin-Token: $ADMIN_TOKEN" localhost:8081/admin/dead-letters/insurance`.
+   L'API lit avec `basicGet`, puis rend les messages avec `nack(requeue)` : la
+   DLQ n'est pas modifiée.
+3. **Classer le motif** :
+   - `MALFORMED_JSON`, `INVALID_ENVELOPE`, `INVALID_PAYLOAD` : le message est
+     faux. **Ne pas rejouer.** Ouvrir un incident côté producteur, exporter le
+     message, puis le purger.
+   - `UNSUPPORTED_CONTRACT` : le consommateur n'accepte pas encore cette
+     version. Déployer le consommateur compatible, puis rejouer.
+   - `MAX_ATTEMPTS_EXCEEDED` : bug du consommateur ou dépendance durablement en
+     panne. Corriger ou attendre, puis rejouer.
+4. **Corriger** : déployer le correctif (ici, simulé en désactivant
+   l'injection de panne).
+5. **Rejouer d'abord un seul message** (`?limit=1`), vérifier l'effet, puis
+   rejouer le reste. Le rejeu republie le corps d'origine dans la file **du
+   consommateur seulement** (exchange par défaut). Les autres abonnés ne
+   reçoivent pas de doublon, et les tentatives repartent de 1 (pas
+   d'en-tête `x-death`). Le message de la DLQ n'est acquitté qu'**après** le
+   confirm de republication.
+6. **Vérifier** : l'offre existe, la DLQ est vide, `events_consumed_total{outcome="applied"}`
+   augmente et l'alerte se résout.
+7. **Interrompre** si un message rejoué revient en DLQ (correctif insuffisant),
+   ou si le taux de `retry` augmente pendant le rejeu.
+
+Exécution réelle :
+
+```text
+$ FAILURE_INJECTION_PERSISTENT_PREFIX= docker compose up -d --wait insurance-service   # "correctif" déployé
+$ curl -s -X POST -H "X-Admin-Token: …" "localhost:8081/admin/dead-letters/insurance/replay?limit=10"
+{"consumer":"insurance","replayed":1}
+09:34:52.493 INFO [event=e47e136d-12e0-4b6b-922a-27fbafc686fd] insurance-service RentalConfirmed v2 -> APPLIED via rabbitmq
+$ curl -s localhost:8081/insurance/offers/RENT-POISON-0001
+{"rentalId":"RENT-POISON-0001",…,"dailyPremium":10.00,"totalPremium":10.00,"currency":"EUR","status":"PROPOSED",…}
+$ curl -s -H "X-Admin-Token: …" localhost:8081/admin/dead-letters/insurance
+{"consumer":"insurance","count":0,"items":[],"transport":"rabbitmq"}
+$ curl -s -X POST -H "X-Admin-Token: …" "localhost:8081/admin/dead-letters/insurance/replay"   # rejouer à nouveau = rien à faire
+{"consumer":"insurance","replayed":0}
+```
+
+## Questions de revue
+
+**Quelle frontière fournit aujourd'hui des tentatives au moins une fois ?**
+Deux frontières : le relais d'outbox (republication jusqu'au confirm, puis
+marquage) et la livraison du courtier (redélivrance de tout message non
+acquitté). En mode Redis, c'est le couple `processing` + reprise.
+
+**Quelle transaction garantit un seul effet métier ?** La transaction MongoDB
+locale du consommateur (TX2). Elle vérifie l'existence de `source_event_id`
+/ `rental_id` et insère l'offre avec sa ligne d'outbox. Les index uniques
+tranchent les courses concurrentes (`DuplicateKeyException` → `DUPLICATE`).
+Aucune garantie « exactement une fois » n'est revendiquée au-delà de cette
+transaction : l'ack, la publication et les autres services restent au moins
+une fois.
+
+**Quand la reprise peut-elle réordonner le travail ?**
+
+- **Retry différé** : le message part 5 s en file de retry, et les messages
+  suivants passent devant.
+- **Rejeu de DLQ** : un fait ancien est traité après des faits plus récents.
+  C'est sans risque ici, car l'offre est créée une seule fois et la
+  projection est monotone.
+- **`nack(requeue)`** avec un prefetch de 10 : les messages déjà prélevés
+  peuvent être traités avant le message remis en file.
+- **Reprise Redis** : elle remet `processing` en tête de `ready` en conservant
+  l'ordre des éléments repris (`LMOVE RIGHT → LEFT`).
+
+C'est pourquoi les gestionnaires ne dépendent pas de l'ordre (lab 02, partie E).
