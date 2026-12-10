@@ -1,0 +1,165 @@
+---
+title: "Lab 04 — Conception de la topologie RabbitMQ"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif
+
+Concevoir la topologie RabbitMQ qui remplace le fan-out applicatif tout en
+préservant les contrats d'événements existants.
+
+::: {.callout-note}
+L'énoncé limite ce lab à une conception (« no application code »). À la
+demande du projet, la topologie a été **implémentée et déployée**. Ce rendu
+présente donc la conception et sa vérification sur le courtier réel.
+:::
+
+## Ce qui a été implémenté
+
+| Élément | Fichier |
+|---|---|
+| Topologie déclarative (exchanges, files, bindings) | `infra/rabbitmq/definitions.json`, importée au démarrage |
+| Configuration du courtier (import, Prometheus par objet) | `infra/rabbitmq/rabbitmq.conf` |
+| Identités par service et permissions | `infra/rabbitmq/init-users.sh` (lab 07) |
+| Producteurs (exchange seulement, jamais une file) | `RabbitEventPublisher` (car-rental et insurance) |
+| Consommateurs (une file par abonnement) | `RabbitEventListeners` (insurance), `app/consumer.py` (pricing) |
+
+## 1. Descripteurs d'abonnement et versions acceptées
+
+| Abonné | Type | Version liée (binding) | Versions comprises par le code |
+|---|---|---|---|
+| `insurance-service` | `RentalConfirmed` | **V2** | V1 et V2 (`RentalFacts`) |
+| `rental-query` (projection) | `RentalConfirmed` | **V1** | V1 et V2 |
+| `rental-query` (projection) | `InsuranceOfferProposed` | V1 | V1 |
+| `rental-query` (projection) | `InsuranceOfferAccepted` | V1 | V1 |
+| `pricing-service` (nouvel abonné) | `RentalConfirmed` | **V2** | V1 et V2 (`extract_demand`) |
+
+Le producteur publie V1 **et** V2 pendant la migration (lab 06). Chaque abonné
+choisit la version qu'il reçoit par son binding.
+
+## 2. Point d'entrée : un exchange `topic` par producteur
+
+- `rental.events` (topic, durable) appartient à `car-rental-service`.
+- `insurance.events` (topic, durable) appartient à `insurance-service`.
+
+**Pourquoi `topic` ?** Les clés `<agrégat>.<fait>.v<version>` permettent à la
+fois un binding exact (`rental.confirmed.v2`) et des abonnements larges
+(`rental.#`, `*.*.v1`) sans modifier le producteur. Les alternatives écartées :
+`direct` interdit les jokers, `fanout` ne permet pas de filtrer par version,
+`headers` est moins lisible et plus coûteux à router.
+
+## 3-4. Files, clés de routage et bindings
+
+```{mermaid}
+flowchart LR
+  P1[car-rental-service] -->|rental.confirmed.v1<br/>rental.confirmed.v2| RE{{rental.events<br/>topic}}
+  P2[insurance-service<br/>outbox] -->|insurance.offer-proposed.v1<br/>insurance.offer-accepted.v1| IE{{insurance.events<br/>topic}}
+  RE -->|rental.confirmed.v2| Q1[[insurance-service.rental-events]]
+  RE -->|rental.confirmed.v1| Q2[[rental-query.events]]
+  RE -->|rental.confirmed.v2| Q3[[pricing-service.rental-events]]
+  IE -->|insurance.offer-proposed.v1| Q2
+  IE -->|insurance.offer-accepted.v1| Q2
+  Q1 -. reject .-> RX{{events.retry<br/>direct}} -.-> Q1R[[…rental-events.retry<br/>TTL 5 s]] -. expire → exchange par défaut .-> Q1
+  Q1 -. consommateur publie .-> DX{{events.dead-letter<br/>direct}} -.-> Q1D[[…rental-events.dlq]]
+```
+
+| Exchange | Type | Clé de routage | File de destination | Propriétaire de la file |
+|---|---|---|---|---|
+| `rental.events` | topic | `rental.confirmed.v2` | `insurance-service.rental-events` | insurance-service |
+| `rental.events` | topic | `rental.confirmed.v1` | `rental-query.events` | rental-query |
+| `rental.events` | topic | `rental.confirmed.v2` | `pricing-service.rental-events` | pricing-service |
+| `insurance.events` | topic | `insurance.offer-proposed.v1` | `rental-query.events` | rental-query |
+| `insurance.events` | topic | `insurance.offer-accepted.v1` | `rental-query.events` | rental-query |
+| `events.retry` | direct | `<nom de file>` | `<file>.retry` (TTL 5 s, renvoi vers la file) | abonné |
+| `events.dead-letter` | direct | `<nom de file>` | `<file>.dlq` | abonné |
+
+Topologie vérifiée sur le courtier en fonctionnement :
+
+```text
+$ rabbitmqctl list_exchanges name type durable
+insurance.events	topic	true
+events.dead-letter	direct	true
+events.retry	direct	true
+rental.events	topic	true
+
+$ rabbitmqctl list_bindings source_name routing_key destination_name
+events.dead-letter	insurance-service.rental-events	insurance-service.rental-events.dlq
+events.dead-letter	pricing-service.rental-events	pricing-service.rental-events.dlq
+events.dead-letter	rental-query.events	rental-query.events.dlq
+events.retry	insurance-service.rental-events	insurance-service.rental-events.retry
+events.retry	pricing-service.rental-events	pricing-service.rental-events.retry
+events.retry	rental-query.events	rental-query.events.retry
+insurance.events	insurance.offer-accepted.v1	rental-query.events
+insurance.events	insurance.offer-proposed.v1	rental-query.events
+rental.events	rental.confirmed.v1	rental-query.events
+rental.events	rental.confirmed.v2	insurance-service.rental-events
+rental.events	rental.confirmed.v2	pricing-service.rental-events
+```
+
+## 5. Ajouter un abonné sans changer le contrat du producteur
+
+L'abonné **`pricing-service`** (classement de la demande par catégorie dans un
+Sorted Set Redis) a été ajouté avec :
+
+1. une file `pricing-service.rental-events` (et ses `.retry`/`.dlq`) et un
+   binding `rental.confirmed.v2` dans `definitions.json` ;
+2. un consommateur Python (`app/consumer.py`, `app/demand.py`) et une identité
+   RabbitMQ `pricing-service` ;
+3. **aucune modification** de `car-rental-service` : ni code, ni configuration,
+   ni contrat.
+
+Preuve : le même fait est livré aux trois files, et pricing l'applique avec le
+même identifiant de corrélation que les autres services.
+
+```text
+--- pricing-service
+2026-12-10 09:46:47,817 INFO pricing POST /quotes -> 200 [corr=lab07-pricing-104647]
+2026-12-10 09:46:48,308 INFO app.consumer RentalConfirmed 7690326e-aeee-4f78-b80c-7fe391ce827f -> applied [corr=lab07-pricing-104647]
+$ curl -s localhost:8000/stats/demand
+{"redis":"up","consumer":"running",…,"ranking":[{"category":"standard","rentals":3,"days":4},{"category":"economy","rentals":3,"days":6},{"category":"premium","rentals":2,"days":5}]}
+```
+
+## 6. Comparaison avec le routeur Python de l'étude de cas
+
+| Critère | Routeur Python + Redis Lists | Exchange `topic` RabbitMQ |
+|---|---|---|
+| Ajouter un abonné | Nouveau descripteur JSON, redémarrage du routeur | Nouvelle file + binding, sans redémarrage |
+| Fenêtre de livraison partielle | Crash entre deux `RPUSH` → un abonné servi, l'autre non | Le confirm n'arrive qu'après routage vers **toutes** les files liées |
+| Durabilité | AOF `everysec` (perte d'environ 1 s possible) | Files durables + messages persistants, confirm après écriture |
+| Composant à exploiter | Un service de plus (routeur), une List `routing` | Aucun : le courtier route |
+| Acquittement, redélivrance, retry, DLQ | Reconstruits dans l'application (lab 03) | Natifs (ack manuel, DLX, TTL, `x-death`) |
+| Rejeu de l'historique | Non | Non : RabbitMQ n'est pas un journal (lab 08) |
+
+## 7. Règles de nommage, de propriété, de déclaration et de retrait
+
+| Règle | Décision |
+|---|---|
+| Exchange | `<producteur-domaine>.events`, de type topic, **un par producteur** ; le producteur en est propriétaire |
+| Clé de routage | `<agrégat>.<fait-en-kebab>.v<N>`, par exemple `insurance.offer-accepted.v1` |
+| File | `<consommateur>.<flux>` ; dérivées `.retry` et `.dlq`. Une file appartient à **un seul** consommateur logique : plusieurs instances du même service s'y partagent le travail (consommateurs concurrents) |
+| Déclaration | **Plateforme** : `definitions.json` versionné et revu en pull request. Les applications ne déclarent rien (permission `configure` = `^$`) et vérifient les files en mode passif |
+| Retrait d'une file | Retirer le binding, attendre que la file soit vide (`messages = 0`) et la DLQ traitée, puis supprimer la file et ses dérivées |
+| Retrait d'une version | Plus aucun binding sur `…vN` : le producteur reçoit un **return** (`mandatory`) et sa ligne d'outbox passe en échec. Cela signale qu'il doit cesser de publier `vN` (lab 06) |
+
+## Décision d'architecture (ADR-04)
+
+**Décision** : un exchange `topic` durable par producteur, une file durable par
+abonnement logique, un retry différé par DLX + TTL et une DLQ alimentée par le
+consommateur. La topologie est déclarée par la plateforme.
+
+**Alternative rejetée — une file partagée par type d'événement, lue par tous
+les services** : les consommateurs seraient concurrents, et chaque fait
+n'atteindrait qu'**un** des services. C'est le comportement voulu pour mettre
+à l'échelle *un* service, mais pas pour notifier *plusieurs* services
+indépendants (constaté avec `LPOP` en NoSQL 08b, partie F).
+
+**Seconde alternative rejetée — topologie déclarée par chaque application au
+démarrage** : c'est pratique en développement, mais cela exige la permission
+`configure`. Deux versions d'une application peuvent alors déclarer des
+arguments différents (`PRECONDITION_FAILED`), et il devient difficile de savoir
+qui possède quoi.
+
+**Conséquences** : un abonné s'ajoute par revue d'un fichier JSON. Les
+consommateurs ont une politique de retry homogène. Il reste un couplage : les
+noms d'exchange et les clés de routage font partie du contrat publié.
