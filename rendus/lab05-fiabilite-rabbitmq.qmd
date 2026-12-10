@@ -1,0 +1,183 @@
+---
+title: "Lab 05 — Fiabilité RabbitMQ"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif
+
+Spécifier, puis implémenter et éprouver, une politique de livraison
+récupérable sur RabbitMQ : confirms, acquittements, prefetch, retry, DLQ et
+rejeu.
+
+## Ce qui a été implémenté
+
+| Exigence | Implémentation |
+|---|---|
+| Confirms éditeur | `spring.rabbitmq.publisher-confirm-type=correlated` ; `RabbitEventPublisher` attend le confirm (délai de 5 s) avant de marquer la ligne `PUBLISHED` |
+| Message non routable = échec | `spring.rabbitmq.template.mandatory=true` + `publisher-returns` ; un `ReturnedMessage` lève `PublicationException` |
+| Persistance | `MessageDeliveryMode.PERSISTENT` (Java) et `delivery_mode=2` (Python) ; files et exchanges `durable` |
+| Ack manuel | `@RabbitListener(ackMode = "MANUAL")`, `basicAck` **après** le commit MongoDB |
+| Prefetch | `spring.rabbitmq.listener.simple.prefetch=${EVENTS_PREFETCH:10}`, concurrence 1 par file ; pricing `basic_qos(10)` |
+| Retry différé | DLX `events.retry` → `<file>.retry` (`x-message-ttl=5000`) → exchange par défaut → `<file>` |
+| Nombre maximal de tentatives | `events.consumer.max-attempts=4`, calculé depuis `x-death` (`reason=rejected`) |
+| DLQ | publication confirmée vers `events.dead-letter`, **puis** ack ; jamais d'ack si la DLQ n'a pas confirmé |
+| Panne de dépendance | `nack(requeue=true)` après 2 s, sans consommer de tentative |
+| Rejeu | `POST /admin/dead-letters/{consumer}/replay` (lab 03) |
+
+## 1. Publication nominale : du confirm à l'ack
+
+```{mermaid}
+sequenceDiagram
+  autonumber
+  participant DB as MongoDB (outbox)
+  participant R as Relais (car-rental)
+  participant X as rental.events
+  participant Q as insurance-service.rental-events
+  participant C as insurance-service
+  participant IDB as MongoDB insurance
+  R->>DB: findAndModify PENDING→PUBLISHING (bail 30 s, attempts+1)
+  R->>X: basic.publish (persistent, mandatory, messageId=eventId)
+  X->>Q: routage rental.confirmed.v2 (+ autres files liées)
+  Q-->>R: basic.ack (confirm) — message écrit
+  R->>DB: PUBLISHING→PUBLISHED
+  Q->>C: basic.deliver (prefetch ≤ 10 non acquittés)
+  C->>IDB: transaction {offre + outbox Proposed}
+  C->>Q: basic.ack
+```
+
+## 2. Points de crash et état résultant
+
+| # | Crash | État après | Reprise | Effet |
+|---|---|---|---|---|
+| C1 | Avant le commit de la réservation | Rien | Le client réessaie | Aucun |
+| C2 | Après le commit, avant la prise par le relais | Outbox `PENDING` | Relais au redémarrage | Retard |
+| C3 | Après la prise (`PUBLISHING`), avant la publication | Bail en cours | Reprise à l'expiration du bail (30 s) | Retard |
+| C4 | Publication envoyée, confirm non reçu | Message peut-être dans les files | Ligne → `PENDING`, republication | **Doublon possible** |
+| C5 | Confirm reçu, avant `PUBLISHED` | Message dans les files, ligne `PUBLISHING` | Bail expiré → republication | **Doublon** |
+| C6 | Courtier tombe après le confirm | Message persistant sur disque | Rechargé au redémarrage du nœud | Aucun (un seul nœud : perdu si le disque est perdu) |
+| C7 | Consommateur tombe avant la transaction | Message non acquitté | Redélivré à la fermeture du canal | Aucun |
+| C8 | Consommateur tombe après le commit, avant l'ack | Offre écrite, message non acquitté | Redélivré → `DUPLICATE` → ack | Doublon absorbé |
+| C9 | Après le commit insurance, avant le relais insurance | `InsuranceOfferProposed` en `PENDING` | Relais insurance | Retard |
+| C10 | DLQ confirmée, avant l'ack de l'original | Copie en DLQ + original redélivré | Seconde mise en DLQ possible | **Doublon en DLQ** (rejeu idempotent) |
+
+Preuve de C2/C4 (courtier arrêté pendant une réservation, `course.py resilience`) :
+
+```text
+OK rental RENT-948AD571 accepted while RabbitMQ is stopped
+OK outbox while the broker is down: {'PENDING': 1, 'PUBLISHING': 1, 'FAILED': 0, 'PUBLISHED': 6, 'oldestUnpublishedAgeSeconds': 3}
+WARN … Publication of e386651b-…:v1 failed (attempt 1), row is now PENDING: java.net.ConnectException: Connection refused
+WARN … Publication of e386651b-…:v1 failed (attempt 2), row is now PENDING: java.net.ConnectException: Connection refused
+INFO … Published RentalConfirmed v1 for RENT-948AD571 via rabbitmq (attempt 3)
+INFO … Published RentalConfirmed v2 for RENT-948AD571 via rabbitmq (attempt 3)
+OK offer created for RENT-948AD571 after the broker came back
+```
+
+## 3. Durabilité et persistance
+
+```text
+$ rabbitmqctl list_queues name durable messages consumers arguments
+insurance-service.rental-events	true	0	1	[{"x-dead-letter-exchange","events.retry"},{"x-dead-letter-routing-key","insurance-service.rental-events"},{"x-queue-type","classic"}]
+insurance-service.rental-events.dlq	true	0	0	[{"x-queue-type","classic"}]
+insurance-service.rental-events.retry	true	0	0	[{"x-dead-letter-exchange",[]},{"x-dead-letter-routing-key","insurance-service.rental-events"},{"x-message-ttl",5000},{"x-queue-type","classic"}]
+… (même structure pour rental-query.events et pricing-service.rental-events)
+```
+
+Exigences :
+
+- exchanges et files **durables** ; volume `rabbitmq-data` et `hostname`
+  fixe, pour que le nœud retrouve ses données au redémarrage ;
+- messages **persistants** pour tous les éditeurs, y compris la DLQ et le
+  rejeu ;
+- un ack éditeur n'est pris en compte qu'**après** le confirm.
+
+En production, il faudrait des **files quorum** sur 3 nœuds (réplication Raft),
+avec `dead-letter-strategy=at-least-once` et `overflow=reject-publish`. Le
+poste de développement n'a qu'un nœud : une file classique durable suffit, mais
+la perte du disque reste une perte de données.
+
+## 4. Prefetch pour un consommateur Insurance lent
+
+```text
+$ rabbitmqctl list_consumers queue_name ack_required prefetch_count
+pricing-service.rental-events	true	10
+rental-query.events	true	10
+insurance-service.rental-events	true	10
+```
+
+Le prefetch borne les messages livrés et non acquittés par consommateur. Pour
+le calibrer, il faut couvrir la latence réseau sans accaparer la file :
+`prefetch ≈ débit cible × (temps de traitement + aller-retour)`.
+
+- **Mesure actuelle** : le traitement prend quelques dizaines de ms (une
+  transaction MongoDB), et la latence de bout en bout est d'environ 0,5 s,
+  dominée par la scrutation de l'outbox. Avec une seule instance par file,
+  `prefetch=10` maximise le débit. Au pire, 10 messages sont redélivrés après
+  un crash, tous idempotents.
+- **Consommateur lent** (500 ms ou plus par message, avec plusieurs
+  instances) : on passerait à `EVENTS_PREFETCH=2`. Un prefetch élevé
+  accumulerait le travail chez une instance pendant que les autres restent
+  inactives, augmenterait la mémoire, et redélivrerait plus de messages en cas
+  de crash.
+
+La concurrence reste à 1 par file pour préserver l'ordre d'arrivée hors retry.
+
+## 5. Retry transitoire et nombre maximal de tentatives
+
+| Paramètre | Valeur | Justification |
+|---|---|---|
+| Délai | 5 s (TTL de la file `.retry`) | Les conflits transitoires (verrouillage optimiste, conflit d'écriture, injection `RENT-FLAKY-*`) se résolvent en quelques secondes |
+| Tentatives maximales | 4 (1 + 3 retries), soit environ 15 s avant la DLQ | Un bug déterministe ne se corrigera pas seul : inutile de bloquer plus longtemps |
+| Comptage | `x-death[queue=<file>, reason=rejected].count` (géré par le courtier, survit au redémarrage du consommateur) | Mesuré sur RabbitMQ 4.1 : 1, 2, 3 au fil des cycles (sonde ci-dessous) |
+| Exclusions | Erreurs permanentes → DLQ directe ; panne de dépendance → remise en file sans compter | Évite d'envoyer en DLQ un trafic sain pendant une panne |
+| Évolution | Paliers exponentiels (`.retry.5s`, `.retry.30s`, `.retry.5m`) | Une seule file à TTL fixe suffit à la démonstration |
+
+Sonde réalisée sur le courtier avec la configuration du projet :
+
+```text
+delivery 1: x-death=None
+delivery 2: x-death=[('insurance-service.rental-events.retry', 'expired', 1), ('insurance-service.rental-events', 'rejected', 1)]
+delivery 3: x-death=[('insurance-service.rental-events.retry', 'expired', 2), ('insurance-service.rental-events', 'rejected', 2)]
+delivery 4: x-death= [('insurance-service.rental-events.retry', 'expired', 3), ('insurance-service.rental-events', 'rejected', 3)]
+dlq depth: 1
+```
+
+Observé dans le service (lab 03) : tentatives à 09:32:38, 43, 48, puis DLQ à
+09:32:53, soit 5 s d'écart à chaque fois.
+
+## 6. Enveloppe de lettre morte et rejeu
+
+- **Corps** : le payload d'origine, octet pour octet, ce qui le rend
+  rejouable.
+- **En-têtes** : `x-original-queue`, `x-consumer`, `x-failure-reason`
+  (`MALFORMED_JSON`, `INVALID_ENVELOPE`, `INVALID_PAYLOAD`,
+  `UNSUPPORTED_CONTRACT`, `MAX_ATTEMPTS_EXCEEDED`), `x-failure-message`
+  (tronqué à 500 caractères), `x-attempts`, `x-failed-at`.
+- **Propriétés conservées** : `message_id` (= `eventId`), `type`,
+  `correlation_id`, `app_id`.
+
+**Rejeu par l'opérateur** : `basicGet` sur la DLQ (sans ack), republication du
+corps vers la **seule** file du consommateur via l'exchange par défaut (sans
+`x-death` : les tentatives repartent de 1, avec `x-replayed-at` et
+`x-previous-failure`), attente du confirm, **puis** ack du message de la DLQ.
+Un crash pendant le rejeu produit au pire deux rejeux, jamais zéro. La
+procédure complète et sa preuve sont dans le [lab 03](lab03-garanties-reprise.qmd#runbook-dlq).
+
+## 7. Ce qui reste hors du périmètre de garantie de RabbitMQ
+
+- **L'unicité de l'effet métier** : RabbitMQ livre *au moins une fois*.
+  L'unicité vient des index uniques MongoDB du consommateur.
+- **L'atomicité « écriture en base + publication »** : c'est l'outbox
+  (lab 06), pas le courtier.
+- **L'ordre** : il est garanti par file et pour une livraison sans incident.
+  Il ne l'est plus après un retry, un rejeu ou un `nack(requeue)`, ni entre
+  files différentes.
+- **L'exactement-une-fois de bout en bout** : il n'est revendiqué nulle part.
+- **La compatibilité des schémas** : le courtier transporte des octets. Les
+  JSON Schemas et les tests de contrat s'en chargent.
+- **La survie à la perte du disque** d'un nœud unique (réplication absente
+  ici).
+- **Les effets de bord** d'un consommateur vers d'autres systèmes (e-mail,
+  paiement), qui devraient eux-mêmes être idempotents.
+- **Le traitement des lettres mortes** : le courtier les conserve, mais la
+  décision (corriger, rejouer, purger) appartient à l'équipe.
