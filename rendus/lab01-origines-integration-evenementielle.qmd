@@ -1,0 +1,219 @@
+---
+title: "Lab 01 — Des appels distants aux faits publiés"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif
+
+Expliquer pourquoi la plateforme de location a besoin d'autre chose que
+d'interfaces REST/RPC, tout en conservant le rôle légitime de la communication
+synchrone.
+
+Dans `rental`, le checkpoint 03 ne contenait qu'un appel REST
+`car-rental-service → pricing-service`. Le projet ajoute la **réservation**
+(`POST /rentals`) et la publication du fait `RentalConfirmed`, consommé par
+`insurance-service` et `pricing-service`.
+
+## Ce qui a été implémenté
+
+| Élément | Fichier |
+|---|---|
+| Endpoint de réservation | `apps/car-rental-service/.../booking/RentalController.java` |
+| Orchestration synchrone (tarif) + écriture transactionnelle | `.../booking/BookingService.java`, `RentalWriter.java` |
+| Client REST du tarif (délais configurables, 503) | `.../pricing/PricingClient.java`, `PricingClientConfiguration.java` |
+| Fait publié | `contracts/events/rental-confirmed/v1` et `v2` |
+| Consommateurs | `apps/insurance-service` et `apps/pricing-service/app/consumer.py` |
+
+## Partie A — Tracer le chemin de la requête
+
+La transposition de la partie A est la suivante :
+
+1. **Requête initiale** : un client HTTP envoie `POST /rentals` avec
+   `customerId`, `plateNumber`, `days` et `options`. Le lab partait de la
+   requête Angular de l'étude de cas.
+2. **Endpoint REST** : `RentalController.create()` valide la requête
+   (`@Valid`) et transmet l'identifiant de corrélation.
+3. **Implémentation exécutée** : `BookingService.book()` est la seule
+   implémentation active, sans mock.
+4. **Contrat synchrone** : `PricingClient.createQuote()` appelle
+   `POST /quotes` (FastAPI). Il n'y a pas de gRPC dans ce projet. Ce REST est
+   l'équivalent du contrat RPC.
+5. **Chemin asynchrone** : la transaction MongoDB écrit `rentals` et
+   `outbox_events`. Le relais publie ensuite vers RabbitMQ.
+
+L'ancien chemin `PUT /cars/{plate}?rent=true` (checkpoint 03) existe toujours.
+Il ne modifie qu'un drapeau en mémoire et **ne publie aucun fait**. Ce n'est pas
+lui qui produit les réactions en aval : il ne faut pas le présenter comme le
+flux événementiel.
+
+### Chemin exécuté aujourd'hui
+
+```{mermaid}
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant R as car-rental-service
+  participant P as pricing-service
+  participant M as MongoDB rental
+  participant O as Relais outbox
+  participant B as RabbitMQ
+  participant I as insurance-service
+  C->>R: POST /rentals (X-Correlation-Id)
+  R->>P: POST /quotes (délai 2 s connexion / 3 s lecture)
+  P-->>R: 200 {daily_rate, total}
+  R->>M: transaction {insert rental, insert outbox v1 + v2}
+  R-->>C: 201 Created + Location
+  Note over O,B: asynchrone, découplé de la réponse HTTP
+  O->>M: findAndModify PENDING → PUBLISHING
+  O->>B: publish rental.confirmed.v1 / v2 (confirm)
+  O->>M: PUBLISHED
+  B->>I: livraison (ack manuel)
+```
+
+### Chemin purement synchrone (alternative refusée)
+
+```{mermaid}
+sequenceDiagram
+  participant C as Client
+  participant R as car-rental-service
+  participant P as pricing-service
+  participant I as insurance-service
+  C->>R: POST /rentals
+  R->>P: POST /quotes
+  R->>I: POST /offers (appel bloquant)
+  I-->>R: 200
+  R-->>C: 201 (échoue si insurance est indisponible)
+```
+
+## Partie B — Matrice de couplage
+
+| Interaction | Temporel | Destination | Contrat | Données | Organisationnel |
+|---|---|---|---|---|---|
+| `car-rental → pricing` (REST) | **Fort** : le tarif est requis avant la réponse | Fort : URL `pricing-service:8000` configurée | `POST /quotes` + champ `daily_rate` mappé explicitement | Faible : aucune donnée partagée | L'équipe pricing doit rester compatible |
+| `car-rental → MongoDB rental` | Fort (même service) | Interne | Schéma du document | Base **privée** du service | Aucun |
+| `car-rental → RabbitMQ` (publication) | **Faible** : l'outbox absorbe la panne du courtier | Faible : exchange `rental.events`, jamais les files | `RentalConfirmed` V1/V2 (JSON Schema) | Le fait est copié, la base reste privée | Gouvernance du contrat, pas des consommateurs |
+| `RabbitMQ → insurance-service` | Faible : file durable | Aucune vers le producteur | Le consommateur lit V1 et V2 | Copie (`vehicle`, prix) dans l'agrégat | Équipe insurance autonome |
+| `insurance → rental_views` | Faible | Aucune | `InsuranceOffer*` V1 | Vue dénormalisée reconstructible | Interne |
+| `RabbitMQ → pricing` (demande) | Faible | Aucune | `RentalConfirmed` V2 | Classement Redis | Abonné ajouté sans modifier le producteur |
+
+Origine des couplages :
+
+- **Réseau** : couplage temporel (disponibilité et latence) des appels
+  synchrones ; la panne de pricing donne un 503 (preuve ci-dessous).
+- **Contrat d'API** : noms de champs, versions et sémantique. Ce couplage
+  subsiste avec les événements, d'où les JSON Schemas versionnés et les tests
+  de contrat.
+- **Propriété du service** : qui peut modifier la donnée. La base MongoDB
+  `rental` n'est lue que par `car-rental-service`. Les autres services
+  reçoivent des faits, jamais un accès à la base.
+
+## Partie C — Quatre options d'intégration
+
+Insurance et Rental Query (projection) ont besoin des faits d'une location
+confirmée.
+
+| Option | Disponibilité | Fraîcheur | Propriété | Coordination des changements | Reprise après donnée manquée |
+|---|---|---|---|---|---|
+| 1. Interroger Rental à chaque besoin | Dépend de Rental à chaque lecture | Immédiate | Claire (Rental) | Chaque évolution d'API impacte tous les appelants | Pas de perte, mais indisponibilité propagée |
+| 2. Récupérer et mettre en cache une copie | Meilleure, tant que le cache est chaud | Bornée par le TTL, potentiellement périmée | Copie sans propriétaire clair | Invalidation à coordonner | Difficile : on ignore ce qu'on a manqué |
+| 3. Lire directement la base de Rental | Couplée à la base de Rental | Immédiate | **Violée** : le schéma interne devient un contrat | Toute migration casse les lecteurs | Aucune garantie |
+| 4. **Consommer `RentalConfirmed`** | Indépendante de Rental une fois le fait reçu | Cohérence à terme (≈ 0,5 s mesurée, voir lab 07) | Rental possède le fait, Insurance possède son agrégat | Contrat versionné, migration V1 → V2 sans arrêt (lab 06) | File durable + outbox + DLQ + rejeu (labs 03, 05) |
+
+Décision : **option 4** pour Insurance et la projection. L'option 1 reste
+pertinente pour une question ponctuelle dont la réponse doit être immédiate,
+comme le tarif.
+
+## Partie D — Scénario d'autonomie des équipes
+
+**Décision d'architecture (ADR-01)** — *Ne pas créer de service générique
+« client-et-location » partagé.*
+
+- **Réutilisation technique utile** : bibliothèques et conventions (format
+  d'enveloppe, corrélation, outbox, politique de retry), dupliquées
+  volontairement dans chaque service plutôt que partagées par un service
+  commun.
+- **Propriété des capacités métier** : Rental possède la réservation et la
+  disponibilité des voitures. Insurance possède l'offre et son acceptation.
+  Pricing possède les tarifs. Chaque équipe déploie seule.
+- **Faits qui traversent les frontières** : `RentalConfirmed` (V1, V2),
+  `InsuranceOfferProposed`, `InsuranceOfferAccepted`. Ce sont des faits
+  passés, immuables et versionnés.
+- **État qui reste interne** : documents MongoDB (`rentals`,
+  `insurance_offers`), lignes d'outbox, compteurs Redis de pricing, état de
+  livraison (files, tentatives).
+
+Un service partagé dont trois équipes demandent des évolutions incompatibles
+devient un goulot d'étranglement organisationnel : chaque changement exige une
+coordination à trois et un déploiement synchronisé.
+
+## Preuves
+
+Sortie réelle (`docker compose`, 2026-12-10) :
+
+```text
+$ curl -s -w "\n%{http_code} %{time_total}s\n" localhost:8080/cars/ABC123/quote?days=3
+{"category":"economy","days":3,"daily_rate":40.0,"total":120.0,"currency":"EUR"}
+200 0.240533s
+
+$ docker compose stop pricing-service
+$ curl -X POST localhost:8080/rentals -d {"customerId":"CUST-LAB01","plateNumber":"ABC123","days":3}
+{"timestamp":"2026-12-10T09:31:33.267+00:00","status":503,"error":"Service Unavailable","path":"/rentals"}
+503 2.123140s
+$ curl -s localhost:8080/cars/ABC123   # aucune location écrite, voiture toujours libre
+{"plate":"ABC123","brand":"Toyota","category":"economy","rented":false}
+
+$ docker compose start pricing-service && docker compose stop insurance-service
+$ curl -i -X POST localhost:8080/rentals -H "X-Correlation-Id: lab01-demo" -d {...,"options":["GPS"]}
+HTTP/1.1 201
+X-Correlation-Id: lab01-demo
+Location: /rentals/RENT-B62CC4E6
+{"rentalId":"RENT-B62CC4E6",...,"price":{"dailyRate":40.00,"total":120.00,"currency":"EUR"},"options":["GPS"],...}
+
+$ rabbitmqctl -q list_queues name messages_ready consumers
+pricing-service.rental-events	0	1
+rental-query.events	1	0
+insurance-service.rental-events	1	0
+$ curl -s -o /dev/null -w '%{http_code}' localhost:8081/insurance/offers/RENT-B62CC4E6   # insurance arrêté
+000
+$ docker compose start insurance-service
+$ curl -s localhost:8081/insurance/offers/RENT-B62CC4E6
+{"rentalId":"RENT-B62CC4E6",...,"dailyPremium":5.00,"totalPremium":15.00,"currency":"EUR","status":"PROPOSED","sourceEventVersion":2,...}
+$ rabbitmqctl -q list_queues name messages_ready consumers
+rental-query.events	0	1
+insurance-service.rental-events	0	1
+```
+
+Lecture :
+
+- **Pricing arrêté** : la réservation échoue en 503 au bout d'environ 2 s
+  (délai de connexion), et rien n'est écrit. C'est le couplage temporel assumé
+  de l'appel synchrone.
+- **Insurance arrêté** : la réservation réussit (201). Le fait attend dans deux
+  files durables (`messages_ready = 1`, `consumers = 0`). L'offre est créée
+  dès le redémarrage. C'est le découplage temporel apporté par le fait publié.
+
+## Questions de revue
+
+**Quels problèmes une interface résout-elle ?** Elle encapsule
+l'implémentation et le stockage : `pricing-service` peut changer son calcul ou
+ajouter un cache Redis sans impact tant que `POST /quotes` reste compatible.
+Elle donne aussi un contrat explicite (types Java `QuoteRequest`/`Quote`, champ
+`daily_rate` mappé) et un point de validation (`days >= 1`, catégorie connue).
+
+**Quelle dépendance subsiste quand REST remplace l'accès direct à la base ?**
+Le couplage temporel (l'appelant attend la réponse), le couplage de
+destination (il connaît l'adresse) et le couplage de contrat. REST supprime
+seulement le couplage au schéma interne.
+
+**Quand un service partagé devient-il un goulot organisationnel ?** Quand
+plusieurs équipes ont besoin d'évolutions incompatibles du même contrat et
+doivent coordonner leurs déploiements. Le backlog du service partagé fixe alors
+leur rythme de livraison.
+
+**Quelle interaction exige encore une réponse synchrone immédiate ?** Le
+**tarif** et la confirmation de réservation : le client doit connaître le prix
+et savoir si la voiture lui est attribuée. Les réactions (offre d'assurance,
+vue consolidée, statistiques) peuvent arriver à terme. L'API d'insurance répond
+404 tant que le fait n'est pas traité, ce que le client doit afficher comme
+« en cours ».
