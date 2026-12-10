@@ -1,0 +1,229 @@
+---
+title: "Lab 06 — Outbox et évolution des contrats"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif
+
+Concevoir, puis implémenter, une publication fiable (outbox transactionnel)
+et une migration contrôlée de version d'événement (`RentalConfirmed` V1 → V2).
+
+## Ce qui a été implémenté
+
+| Élément | Fichier |
+|---|---|
+| Transaction location + outbox | `car-rental-service/.../booking/RentalWriter.java` (`@Transactional`, `MongoTransactionManager`) |
+| Ligne d'outbox | `.../events/OutboxEvent.java` (collection `outbox_events`) |
+| Machine à états du relais | `.../events/OutboxStatus.java`, `OutboxStore.java`, `OutboxRelay.java` |
+| Outbox côté insurance (offre + `InsuranceOffer*`) | `insurance-service/.../outbox/*`, `InsuranceOfferService.java` |
+| Contrats V1 et V2 | `contracts/events/rental-confirmed/v1`, `v2` (JSON Schema 2020-12 + exemples) |
+| Double publication pilotée par configuration | `events.rental-confirmed.versions` (`EVENTS_RENTAL_CONFIRMED_VERSIONS`, défaut `1,2`) |
+| Lecteurs tolérants | `RentalFacts` (Java), `extract_demand` (Python) |
+| Tests de compatibilité | `RentalEventFactoryTest`, `RentalFactsTest`, `InsuranceEventsContractTest`, `test_demand.py` |
+| Supervision de l'outbox | `GET /admin/outbox`, métriques `outbox_events{status}`, `outbox_oldest_unpublished_age_seconds` |
+
+## 1-2. La double écriture et ce qui reste après un échec
+
+```{mermaid}
+sequenceDiagram
+  participant S as Service
+  participant DB as MongoDB
+  participant MQ as Courtier
+  rect rgb(255, 235, 235)
+  Note over S,MQ: Sans outbox (refusé)
+  S->>DB: insert rental — commit
+  S--xMQ: publish → courtier indisponible / crash
+  Note over DB,MQ: la location existe, le fait est perdu<br/>(ou l'inverse si on publie avant le commit)
+  end
+  rect rgb(235, 255, 235)
+  Note over S,MQ: Avec outbox (implémenté)
+  S->>DB: TX {insert rental, insert outbox v1, insert outbox v2} — commit
+  Note over DB: le fait est durable dans la même base que l'état
+  S-->>MQ: (plus tard) relais : publish + confirm → PUBLISHED
+  end
+```
+
+Après un échec de publication, il reste la location (`rentals`, `ACTIVE`) et
+deux lignes d'outbox `PENDING` avec `attempts`, `next_attempt_at` et
+`last_error`. **Aucun fait n'est perdu** : il est seulement retardé, et le
+retard est mesurable (`outbox_oldest_unpublished_age_seconds`).
+
+## 3. Schéma de la ligne d'outbox
+
+Document réel (`rental.outbox_events`, payload omis) :
+
+```text
+{
+  _id: '0c5ec540-c258-44e2-b3ff-691ebc4320a5:v1',      ← identité de la ligne (fait + version)
+  event_id: '0c5ec540-c258-44e2-b3ff-691ebc4320a5',     ← identité du fait (partagée par V1/V2)
+  event_type: 'RentalConfirmed',
+  event_version: 1,
+  aggregate_type: 'Rental',
+  aggregate_id: 'RENT-0DCFC6F2',                         ← identité de l'agrégat
+  routing_key: 'rental.confirmed.v1',                    ← transport, hors contrat
+  correlation_id: 'lab07-103534',
+  occurred_at: ISODate('2026-12-10T09:35:34.546Z'),      ← date d'occurrence (commit)
+  status: 'PUBLISHED',                                   ← état de publication
+  attempts: 1,
+  next_attempt_at: ISODate('2026-12-10T09:35:34.546Z'),
+  published_at: ISODate('2026-12-10T09:35:35.012Z')
+  (+ payload : JSON exact publié ; lease_until et last_error si nécessaire)
+}
+```
+
+Le `payload` est stocké sous forme de **chaîne**. Les octets publiés sont
+exactement ceux qui ont été validés au commit, et une republication est
+identique au bit près. Index : `ix_outbox_status_next_attempt`
+(`status`, `next_attempt_at`) pour la scrutation, `ix_outbox_aggregate` pour le
+diagnostic.
+
+## 4. États du relais et règle pour éditeurs concurrents
+
+```{mermaid}
+stateDiagram-v2
+  [*] --> PENDING: commit de la transaction métier
+  PENDING --> PUBLISHING: claim (findAndModify, bail 30 s, attempts+1)
+  PUBLISHING --> PUBLISHED: confirm du courtier et routage OK
+  PUBLISHING --> PENDING: échec (backoff 2^n s, max 60 s, last_error)
+  PUBLISHING --> PUBLISHING: bail expiré → reprise par une autre instance
+  PUBLISHING --> FAILED: attempts ≥ 10 (alerte OutboxRowsFailed)
+  FAILED --> PENDING: POST /admin/outbox/{id}/retry (opérateur)
+  PUBLISHED --> [*]
+```
+
+**Règle de concurrence** : une ligne n'est publiée que par l'instance qui l'a
+**réclamée**. Le `findAndModify` est atomique, avec le filtre
+`status=PENDING ∧ next_attempt_at ≤ now` **ou** `status=PUBLISHING ∧
+lease_until < now`. Deux relais ne peuvent donc pas réclamer la même ligne en
+même temps. Un relais mort libère ses lignes à l'expiration du bail. Les
+marquages `PUBLISHED`/`FAILED` sont conditionnés à `status=PUBLISHING`.
+
+Limite assumée : avec plusieurs relais, deux lignes d'un **même agrégat**
+peuvent partir dans le désordre. Les consommateurs ne dépendent pas de l'ordre
+(lab 02, partie E). Si l'ordre devenait nécessaire, on ne réclamerait que la
+plus ancienne ligne non publiée de chaque `aggregate_id`.
+
+Preuve de reprise (courtier arrêté, puis redémarré) :
+
+```text
+WARN Publication of e386651b-…:v1 failed (attempt 1), row is now PENDING: java.net.ConnectException: Connection refused
+WARN Publication of e386651b-…:v1 failed (attempt 2), row is now PENDING: java.net.ConnectException: Connection refused
+INFO Published RentalConfirmed v1 for RENT-948AD571 via rabbitmq (attempt 3)
+```
+
+## 5. Relais par scrutation ou CDC de la table d'outbox
+
+| Critère | Scrutation (implémentée) | CDC (change streams MongoDB / Debezium) |
+|---|---|---|
+| Latence | ≤ période de scrutation (500 ms) | Quelques ms |
+| Charge sur la base | Une requête indexée par tick | Lecture de l'oplog, sans requête |
+| États par ligne (retry, backoff, `FAILED`) | Natifs, dans la ligne | À reconstruire hors base (le flux CDC est « en avant seulement ») |
+| Reprise après arrêt long | Les lignes `PENDING` attendent sans limite | Le jeton de reprise doit rester dans la fenêtre de l'oplog, sinon il faut un instantané |
+| Infrastructure | Aucune | Kafka Connect / Debezium ou un worker de change streams, avec son propre stockage d'offsets |
+| Observabilité | `countByStatus`, âge de la plus ancienne ligne | Retard du connecteur |
+
+**Décision** : scrutation. La latence mesurée (environ 0,5 s de bout en bout)
+respecte l'objectif du lab 07 (p95 < 10 s), et l'état de chaque ligne
+(tentatives, dernière erreur, `FAILED`) simplifie l'exploitation. On passerait
+au CDC si le débit rendait la scrutation coûteuse (plusieurs centaines de
+lignes/s) ou si l'objectif de latence passait sous 100 ms.
+
+## 6. Proposition `RentalConfirmed` V2 et consommateurs concernés
+
+**Pourquoi une V2 ?** Insurance a besoin des **options** choisies : un
+conducteur additionnel ajoute 2 € par jour à la prime. V1 ne les publie pas.
+V2 restructure aussi le fait en sous-objets (`vehicle`, `period`, `price`).
+Comme des champs V1 sont supprimés, la rupture est assumée et la version
+change. Les deux versions **partagent le même `eventId`**, car elles décrivent
+le même fait.
+
+| Champ V1 | Champ V2 |
+|---|---|
+| `plateNumber`, `carBrand`, `carCategory` | `vehicle.{plateNumber, brand, category}` |
+| `days`, `startDate`, `endDate` | `period.{days, startDate, endDate}` |
+| `dailyRate`, `totalPrice`, `currency` | `price.{dailyRate, total, currency}` |
+| — | `options[]` (nouveau, requis) |
+
+Consommateurs concernés : `insurance-service` (offre), `rental-query`
+(projection) et `pricing-service` (demande). Le producteur est
+`car-rental-service`.
+
+### Matrice de compatibilité V1/V2
+
+| | Lit V1 | Lit V2 | Lié à | Effet de V2 |
+|---|---|---|---|---|
+| insurance-service | Oui (options = aucune) | Oui | **v2** | Surcharge conducteur additionnel appliquée |
+| rental-query | Oui | Oui | **v1** (migration non terminée) | `options` renseignées en V2 seulement |
+| pricing-service | Oui | Oui | **v2** | Aucun (catégorie, jours) |
+| Archive `projection_events` | Doit relire V1 **et** V2 | | | Bloque le retrait du parseur V1 |
+
+### Plan de migration (sans arrêt)
+
+1. **Consommateurs tolérants** (V1 + V2) déployés en premier. *Fait.*
+2. **Double publication** V1 + V2 par le producteur
+   (`EVENTS_RENTAL_CONFIRMED_VERSIONS=1,2`). *État actuel.*
+3. **Bascule des bindings** de chaque abonné vers `v2` : insurance et pricing
+   *faits* ; rental-query *démontré ci-dessous, puis remis en v1*.
+4. **Preuve de retrait**, puis `EVENTS_RENTAL_CONFIRMED_VERSIONS=2`.
+5. **Retrait du parseur V1** une fois l'archive de projection convertie
+   (upcast V1 → V2) ou expurgée.
+
+## 7. Tests de compatibilité et preuve de retrait de V1
+
+Tests automatisés (exécutés en CI à chaque modification de `contracts/**`) :
+
+| Test | Ce qu'il prouve |
+|---|---|
+| `RentalEventFactoryTest.v1PayloadMatchesItsPublishedSchema` / `v2…` | Le producteur respecte chaque schéma |
+| `publishedExamplesRemainValid` | Les exemples documentés restent valides |
+| `v1PayloadIsRejectedByTheV2Schema` | V2 est bien une **rupture** (le changement de version est justifié) |
+| `dualPublishStagesOneRowPerVersionWithTheSameFactIdentity` | Même `eventId`, deux lignes, deux clés de routage |
+| `RentalFactsTest.v1AndV2OfTheSameFactUpcastToTheSameBusinessFacts` | Les deux versions donnent les mêmes faits métier |
+| `unknownAdditiveFieldsAreIgnored` | Un ajout compatible ne casse pas le lecteur |
+| `v2ShapeAnnouncedAsV1IsAPermanentFailure` | Une enveloppe incohérente part en DLQ (permanent) |
+| `test_same_fact_counts_once_even_across_versions` (Python) | V1 puis V2 du même fait : un seul incrément |
+
+**Preuve de retrait, exécutée sur la plateforme.** La projection a été basculée
+en V2 et son binding V1 retiré. Le producteur détecte alors que V1 n'est plus
+routée nulle part :
+
+```text
+$ rabbitmqctl list_bindings | grep rental.confirmed
+rental.events	rental.confirmed.v2	insurance-service.rental-events
+rental.events	rental.confirmed.v2	pricing-service.rental-events
+rental.events	rental.confirmed.v2	rental-query.events
+POST /rentals -> RENT-2FDA5FF1
+WARN Publication of 5890ab60-…:v1 failed (attempt 1), row is now PENDING: Unroutable rental.confirmed.v1: NO_ROUTE
+INFO Published RentalConfirmed v2 for RENT-2FDA5FF1 via rabbitmq (attempt 1)
+INFO rental-query RentalConfirmed v2 -> APPLIED via rabbitmq
+$ mongosh rental --eval db.outbox_events.find({aggregate_id:'RENT-2FDA5FF1'},…)
+[ { event_version: 1, status: 'PENDING', attempts: 3, last_error: 'Unroutable rental.confirmed.v1: NO_ROUTE' },
+  { event_version: 2, status: 'PUBLISHED', attempts: 1 } ]
+```
+
+Après remise du binding V1 (retour à l'état documenté), la ligne V1 en attente
+est publiée, et la projection la **déduplique** grâce à l'identité partagée du
+fait :
+
+```text
+INFO Published RentalConfirmed v1 for RENT-2FDA5FF1 via rabbitmq (attempt 4)
+INFO rental-query RentalConfirmed v1 -> DUPLICATE via rabbitmq
+```
+
+Critères pour couper V1 (étape 4) :
+
+1. `rabbitmqctl list_bindings | grep rental.confirmed.v1` ne renvoie rien ;
+2. `events_consumed_total{type="RentalConfirmed",version="1"}` n'augmente plus
+   chez aucun consommateur sur une fenêtre convenue (par exemple 7 jours) ;
+3. les lignes V1 de l'outbox échouent en `NO_ROUTE` ; c'est le signal, et
+   `EVENTS_RENTAL_CONFIRMED_VERSIONS=2` les arrête.
+
+Les lignes V1 restantes passent en `FAILED` puis sont purgées par l'opérateur.
+
+## Livrables du lab
+
+- Diagramme de l'échec de double écriture : section 1-2.
+- Schéma de l'outbox et machine à états du relais : sections 3 et 4.
+- Matrice de compatibilité V1/V2 : section 6.
+- Décision scrutation contre CDC : section 5.
