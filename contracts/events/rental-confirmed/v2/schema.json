@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rental.local/contracts/events/rental-confirmed/v2/schema.json",
+  "title": "RentalConfirmedV2",
+  "description": "Breaking revision of RentalConfirmed: vehicle, period and price become nested objects and the chosen options are published.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "eventId",
+    "eventType",
+    "eventVersion",
+    "occurredAt",
+    "producer",
+    "rentalId",
+    "customerId",
+    "vehicle",
+    "period",
+    "price",
+    "options"
+  ],
+  "properties": {
+    "eventId": { "type": "string", "format": "uuid", "description": "Same identity as the V1 representation of the same fact." },
+    "eventType": { "const": "RentalConfirmed" },
+    "eventVersion": { "const": 2 },
+    "occurredAt": { "type": "string", "format": "date-time" },
+    "producer": { "const": "car-rental-service" },
+    "correlationId": { "type": ["string", "null"], "maxLength": 128 },
+    "rentalId": { "type": "string", "pattern": "^RENT-[A-Z0-9-]{4,40}$" },
+    "customerId": { "type": "string", "minLength": 1, "maxLength": 64 },
+    "vehicle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plateNumber", "brand", "category"],
+      "properties": {
+        "plateNumber": { "type": "string", "minLength": 1 },
+        "brand": { "type": "string", "minLength": 1 },
+        "category": { "enum": ["economy", "standard", "premium"] }
+      }
+    },
+    "period": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startDate", "endDate", "days"],
+      "properties": {
+        "startDate": { "type": "string", "format": "date" },
+        "endDate": { "type": "string", "format": "date" },
+        "days": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "price": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dailyRate", "total", "currency"],
+      "properties": {
+        "dailyRate": { "type": "number", "minimum": 0 },
+        "total": { "type": "number", "minimum": 0 },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" }
+      }
+    },
+    "options": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["GPS", "CHILD_SEAT", "ADDITIONAL_DRIVER", "SNOW_CHAINS"] }
+    }
+  }
+}

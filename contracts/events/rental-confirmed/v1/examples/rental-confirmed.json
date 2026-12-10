@@ -1,0 +1,19 @@
+{
+  "eventId": "0f8d7a52-6a43-4f53-9a8e-1d2f3c4b5a60",
+  "eventType": "RentalConfirmed",
+  "eventVersion": 1,
+  "occurredAt": "2026-12-10T09:00:00Z",
+  "producer": "car-rental-service",
+  "correlationId": "c0ffee00-1234-4cde-8f00-000000000042",
+  "rentalId": "RENT-42AB",
+  "customerId": "CUST-001",
+  "plateNumber": "ABC123",
+  "carBrand": "Toyota",
+  "carCategory": "economy",
+  "days": 3,
+  "dailyRate": 40.0,
+  "totalPrice": 120.0,
+  "currency": "EUR",
+  "startDate": "2026-12-10",
+  "endDate": "2026-12-13"
+}
