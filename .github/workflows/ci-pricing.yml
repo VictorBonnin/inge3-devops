@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps/pricing-service/**'
       - '.github/workflows/ci-pricing.yml'
+      - 'contracts/**'
   pull_request:
     branches: [main]
   workflow_dispatch:

@@ -13,11 +13,18 @@ import sys
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 CAR_SERVICE = ROOT / "apps" / "car-rental-service"
+INSURANCE_SERVICE = ROOT / "apps" / "insurance-service"
+JAVA_SERVICES = (CAR_SERVICE, INSURANCE_SERVICE)
 PRICING_SERVICE = ROOT / "apps" / "pricing-service"
+GRADLE_IMAGE = (
+    "gradle:8.14-jdk17@sha256:"
+    "a9ead09d1462d8c4ae77554f63200a0088c687e2edb628071537bb84ceaf71fe"
+)
+ADMIN_HEADERS = {"X-Admin-Token": os.getenv("ADMIN_TOKEN", "local-dev-only")}
 WORKFLOWS = ROOT / ".github" / "workflows"
 
 ACTION_SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -35,8 +42,38 @@ def gradle_command() -> list[str]:
     return ["./gradlew"]
 
 
+def gradle(service: Path, *tasks: str) -> None:
+    """Run Gradle locally, or in the pinned JDK 17 image when COURSE_GRADLE_DOCKER=1.
+
+    The Docker mode helps when the host JDK is newer than Gradle 8.14 supports.
+    """
+    if os.getenv("COURSE_GRADLE_DOCKER") == "1":
+        require_command("docker")
+        workdir = "/work/" + service.relative_to(ROOT).as_posix()
+        run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                "rental-gradle-cache:/home/gradle/.gradle",
+                "-v",
+                f"{ROOT}:/work",
+                "-w",
+                workdir,
+                GRADLE_IMAGE,
+                "gradle",
+                "--no-daemon",
+                *tasks,
+            ]
+        )
+    else:
+        run([*gradle_command(), *tasks], cwd=service)
+
+
 def test_java() -> None:
-    run([*gradle_command(), "clean", "test"], cwd=CAR_SERVICE)
+    for service in JAVA_SERVICES:
+        gradle(service, "clean", "test")
 
 
 def test_python() -> None:
@@ -61,7 +98,8 @@ def test() -> None:
 
 
 def lint_java() -> None:
-    run([*gradle_command(), "checkstyleMain", "checkstyleTest"], cwd=CAR_SERVICE)
+    for service in JAVA_SERVICES:
+        gradle(service, "checkstyleMain", "checkstyleTest")
 
 
 def lint_python() -> None:
@@ -156,6 +194,7 @@ def smoke() -> None:
     wait_for("http://localhost:8080/health")
     wait_for("http://localhost:8080/cars")
     wait_for("http://localhost:8000/health")
+    wait_for("http://localhost:8081/health")
 
     with urlopen(
         "http://localhost:8080/cars/ABC123/quote?days=3", timeout=5
@@ -169,6 +208,55 @@ def smoke() -> None:
 def integration() -> None:
     smoke()
     run([sys.executable, "tests/integration/test_inter_service.py"])
+    run([sys.executable, "tests/integration/test_event_flow.py"])
+
+
+def http_json(method: str, url: str, body: object | None = None) -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    request = Request(url, data=data, method=method)
+    request.add_header("Content-Type", "application/json")
+    for name, value in ADMIN_HEADERS.items():
+        request.add_header(name, value)
+    try:
+        with urlopen(request, timeout=10) as response:
+            return response.status, json.load(response)
+    except HTTPError as error:
+        return error.code, json.loads(error.read() or b"{}")
+
+
+def resilience() -> None:
+    """Stop RabbitMQ, book a car, restart RabbitMQ: the outbox delivers the fact."""
+    require_command("docker")
+    run(["docker", "compose", "stop", "rabbitmq"])
+    rental_id = None
+    try:
+        status, rental = http_json(
+            "POST",
+            "http://localhost:8080/rentals",
+            {"customerId": "CUST-RESILIENCE", "plateNumber": "XYZ789", "days": 1},
+        )
+        if status != 201:
+            raise RuntimeError(f"Booking must not depend on the broker, got HTTP {status}")
+        rental_id = rental["rentalId"]
+        print(f"OK rental {rental_id} accepted while RabbitMQ is stopped")
+        time.sleep(3)
+        _, outbox = http_json("GET", "http://localhost:8080/admin/outbox")
+        print(f"OK outbox while the broker is down: {outbox['rows']}")
+        if outbox["rows"]["PENDING"] + outbox["rows"]["PUBLISHING"] < 1:
+            raise RuntimeError("The fact should wait in the outbox")
+        wait_for("http://localhost:8000/health")
+        wait_for("http://localhost:8081/health")
+    finally:
+        run(["docker", "compose", "start", "rabbitmq"])
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        status, _ = http_json("GET", f"http://localhost:8081/insurance/offers/{rental_id}")
+        if status == 200:
+            print(f"OK offer created for {rental_id} after the broker came back")
+            http_json("POST", f"http://localhost:8080/rentals/{rental_id}/return")
+            return
+        time.sleep(2)
+    raise RuntimeError("The outbox did not deliver the pending fact")
 
 
 def degraded() -> None:
@@ -189,6 +277,7 @@ def compose_test() -> None:
     try:
         compose_up()
         integration()
+        resilience()
         run(["docker", "compose", "stop", "pricing-service"])
         degraded()
     finally:
@@ -238,6 +327,7 @@ def main() -> int:
             "compose-test",
             "degraded",
             "integration",
+            "resilience",
             "smoke",
         ],
     )
@@ -258,6 +348,7 @@ def main() -> int:
         "compose-test": compose_test,
         "degraded": degraded,
         "integration": integration,
+        "resilience": resilience,
         "smoke": smoke,
     }
 

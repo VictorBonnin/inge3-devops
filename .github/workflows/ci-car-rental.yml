@@ -6,6 +6,7 @@ on:
     paths:
       - 'apps/car-rental-service/**'
       - '.github/workflows/ci-car-rental.yml'
+      - 'contracts/**'
   pull_request:
     branches: [main]
   workflow_dispatch:
