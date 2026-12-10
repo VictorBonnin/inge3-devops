@@ -1,0 +1,308 @@
+---
+title: "Lab 02 — Faits, vues locales et Redis Lists"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif
+
+Relier la sémantique d'un événement métier aux données possédées par les
+consommateurs, à CQRS et au mécanisme de livraison de référence par Redis
+Lists.
+
+## Ce qui a été implémenté
+
+| Élément | Fichier |
+|---|---|
+| Contrats `RentalConfirmed` V1/V2, `InsuranceOfferProposed/Accepted` V1 | `contracts/events/**/schema.json` + `examples/` |
+| Construction du fait côté producteur | `car-rental-service/.../events/RentalEventFactory.java` |
+| Lecture tolérante V1/V2 côté consommateur | `insurance-service/.../insurance/RentalFacts.java` |
+| Agrégat Insurance (état faisant autorité) | `.../insurance/InsuranceOffer.java`, `InsuranceOfferService.java` |
+| Projection CQRS `rental_views` + archive | `.../query/RentalView.java`, `RentalViewProjector.java`, `ProjectionRebuildService.java` |
+| Transport Redis Lists (producteur) | `car-rental-service/.../events/RedisListsEventPublisher.java` (fan-out Lua) |
+| Transport Redis Lists (consommateur fiable) | `insurance-service/.../messaging/redis/RedisListWorker.java` |
+| Configuration Redis (AOF, mémoire, éviction) | `docker-compose.yml`, service `redis` |
+
+Le transport se choisit au déploiement : `EVENTS_TRANSPORT=redis-lists` pour la
+référence de ce lab, `rabbitmq` (défaut) pour la cible des labs 04-05. Le
+contrat et les gestionnaires métier sont les mêmes dans les deux modes.
+
+## Partie A — Classer le message
+
+Exemple publié : `contracts/events/rental-confirmed/v1/examples/rental-confirmed.json`.
+
+```json
+{
+  "eventId": "0f8d7a52-6a43-4f53-9a8e-1d2f3c4b5a60",
+  "eventType": "RentalConfirmed",
+  "eventVersion": 1,
+  "occurredAt": "2026-12-10T09:00:00Z",
+  "producer": "car-rental-service",
+  "correlationId": "c0ffee00-1234-4cde-8f00-000000000042",
+  "rentalId": "RENT-42AB",
+  "customerId": "CUST-001",
+  "plateNumber": "ABC123",
+  "carBrand": "Toyota",
+  "carCategory": "economy",
+  "days": 3,
+  "dailyRate": 40.0,
+  "totalPrice": 120.0,
+  "currency": "EUR",
+  "startDate": "2026-12-10",
+  "endDate": "2026-12-13"
+}
+```
+
+| Rôle | Champs |
+|---|---|
+| Identité de l'événement | `eventId` (UUID). C'est l'identité **du fait** : V1 et V2 du même fait la partagent. |
+| Type et version | `eventType`, `eventVersion` (`const` dans le schéma) |
+| Identifiants métier | `rentalId` (agrégat), `customerId`, `plateNumber` |
+| Charge utile | véhicule, période, prix (instantané au moment de la confirmation) |
+| Date d'occurrence | `occurredAt` (instant de la transaction, pas de la publication) |
+| Métadonnées techniques | `producer`, `correlationId` (traçabilité, sans valeur métier) |
+
+**Fait métier et transport sont séparés.** La clé de routage
+`rental.confirmed.v1`, les noms des Lists (`events:insurance-service:ready`) et
+les files RabbitMQ n'apparaissent pas dans le JSON. Ils vivent dans la ligne
+d'outbox (`routing_key`), dans la configuration `events.redis.routes` et dans
+`definitions.json`. On peut ainsi changer de transport sans changer le contrat,
+comme le montre la bascule Redis ↔ RabbitMQ.
+
+**C'est un événement, pas une commande.** Le nom est au passé, le producteur
+n'attend aucune réponse et ignore qui réagit. Aucun consommateur ne peut le
+refuser : il peut seulement ne pas l'exploiter. Une commande serait
+`CreateInsuranceOffer`, adressée à un destinataire précis.
+
+**Événement de domaine interne ?** Non : `BookingService` construit
+directement l'événement d'intégration à partir de l'agrégat, via
+`RentalEventFactory`, dans la même transaction. C'est une simplification
+assumée. Un événement interne (`RentalBooked`) traduit ensuite en événement
+d'intégration permettrait de faire évoluer le modèle interne sans toucher au
+contrat. Ici, c'est la factory qui joue cette couche de traduction (V1 et V2
+sont deux traductions du même agrégat).
+
+## Partie B — Vues possédées par les consommateurs
+
+```{mermaid}
+flowchart LR
+  subgraph Rental[car-rental-service — propriétaire]
+    R[(rentals<br/>agrégat Rental)]
+  end
+  subgraph Insurance[insurance-service]
+    O[(insurance_offers<br/>agrégat — fait autorité)]
+    V[(rental_views<br/>projection — ne fait pas autorité)]
+    A[(projection_events<br/>archive pour reconstruction)]
+  end
+  R -- RentalConfirmed V2 --> O
+  R -- RentalConfirmed V1 --> V
+  O -- InsuranceOfferProposed / Accepted V1 --> V
+  V -. reconstruction .- A
+```
+
+1. **Réaction d'Insurance** : `RentalConfirmedHandler` → `RentalFacts.from()`
+   (V1 ou V2) → `InsuranceOfferService.proposeFor()`. En une transaction
+   MongoDB : insertion de l'offre et de la ligne d'outbox
+   `InsuranceOfferProposed`.
+2. **État faisant autorité** : le document `insurance_offers` (prime, statut
+   `PROPOSED`/`ACCEPTED`). **Clé d'idempotence** : `source_event_id` (= `eventId`
+   du fait, index unique `ux_offers_source_event_id`), plus l'invariant métier
+   « une offre par location » (`ux_offers_rental_id`).
+3. **Consommation par Rental Query** : la file `rental-query.events` reçoit
+   `rental.confirmed.v1` et `insurance.offer-*.v1` ; `RentalViewProjector`
+   applique chaque fait.
+4. **Forme et propriété de `rental_views`** : un document par `rentalId`
+   (`_id`), dénormalisé (véhicule, période, prix, statut d'assurance, primes,
+   `applied_events`, `last_event_id/at`). Il appartient au module query, est
+   alimenté uniquement par des faits publiés et peut être reconstruit à tout
+   moment.
+5. **Données dupliquées** : véhicule et prix (possédés par Rental), primes et
+   statut (possédés par Insurance). La duplication permet de répondre en
+   **une lecture** à « que sait-on de la location X ? » sans appeler deux
+   services ni joindre deux bases.
+
+Comportement attendu, puis observé, de l'API de la vue :
+
+| Moment | Réponse attendue | Observé |
+|---|---|---|
+| Avant tout fait | `404` | `404` |
+| Vue partielle (location sans assurance, ou assurance avant location) | `200`, `completeness: PARTIAL` | `PARTIAL`, `insuranceStatus: NONE` |
+| Vue complète | `200`, `COMPLETE`, statut d'assurance à jour | `COMPLETE` (`PROPOSED`, puis `ACCEPTED`) |
+
+```text
+$ curl -s -w " %{http_code}" localhost:8081/rental-views/RENT-UNKNOWN-0001
+ 404
+$ curl -s localhost:8081/rental-views/RENT-POISON-0002   # assurance en échec : vue partielle
+{'rentalStatus': 'CONFIRMED', 'insuranceStatus': 'NONE', 'completeness': 'PARTIAL', 'appliedEvents': 1, 'totalPrice': 80.0, 'dailyPremium': None}
+$ curl -s localhost:8081/rental-views/RENT-D3FF6A6A   # cas nominal
+{'rentalStatus': 'CONFIRMED', 'insuranceStatus': 'PROPOSED', 'completeness': 'COMPLETE', 'appliedEvents': 2, 'totalPrice': 120.0, 'dailyPremium': 6.0}
+$ curl -X POST localhost:8081/insurance/offers/RENT-D3FF6A6A/accept ; curl -s localhost:8081/rental-views/RENT-D3FF6A6A
+{'rentalStatus': 'CONFIRMED', 'insuranceStatus': 'ACCEPTED', 'completeness': 'COMPLETE', 'appliedEvents': 3, 'totalPrice': 120.0, 'dailyPremium': 6.0}
+```
+
+## Partie C — Journaux de base de données et événements
+
+Le projet utilise MongoDB. L'équivalent du WAL PostgreSQL est l'**oplog** du
+replica set, et le CDC brut correspond aux **change streams**.
+
+| Élément | Producteur | Propriétaire sémantique | Lecteur visé | Obligation de compatibilité |
+|---|---|---|---|---|
+| Entrée d'oplog (`local.oplog.rs`) | `mongod` | Moteur de base | Membres du replica set | Aucune envers les applications (format interne, lié à la version) |
+| Événement de change stream sur `rental.rentals` | MongoDB | Personne côté métier : reflète le schéma **interne** | Connecteur CDC (Debezium…) | Implicite et fragile : renommer `daily_rate` casse les lecteurs |
+| Ligne `rental.outbox_events` | `car-rental-service` (même transaction) | car-rental-service | Relais d'outbox (interne) | Interne. Seul le champ `payload` est contractuel |
+| `RentalConfirmed` publié | car-rental-service | car-rental-service, gardien du contrat | insurance, rental-query, pricing | JSON Schema versionné, V1 conservé jusqu'au retrait prouvé (lab 06) |
+| Entrée `insurance.projection_events` | module rental-query | rental-query | Procédure de reconstruction | Relire **toutes** les versions archivées (V1, V2) tant qu'elles existent |
+
+**Pourquoi l'archive n'est pas l'event store de l'agrégat Rental** :
+
+- elle ne contient que les faits **auxquels la projection est abonnée** (ici
+  V1 seulement pour les locations) ;
+- elle est écrite **par un consommateur**, après coup, et ne participe à
+  aucune décision de l'agrégat ;
+- certains changements d'état de Rental ne sont jamais publiés (le retour
+  `ACTIVE → RETURNED`), si bien que l'état de Rental ne peut pas en être
+  dérivé ;
+- l'agrégat Rental est stocké par état (document `rentals`), pas par
+  événements.
+
+Elle reconstruit fidèlement **la vue**, mais pas l'agrégat.
+
+## Partie D — Topologie Redis Lists
+
+### Noms des Lists
+
+| Rôle (étude de cas) | Projet | Commentaire |
+|---|---|---|
+| `published` | *(n'existe pas)* | La file « publiée » durable est l'**outbox MongoDB**. |
+| `routing` | *(n'existe pas)* | Pas de routeur : un script Lua ajoute la charge utile à toutes les Lists d'abonnés en une opération atomique. |
+| `ready` | `events:insurance-service:ready`, `events:rental-query:ready` | Une List par abonnement (`events.redis.routes`) |
+| `processing` | `events:<consumer>:processing` | Travail pris par `LMOVE`, en attente d'acquittement par `LREM` |
+| *(DLQ)* | `events:<consumer>:dead-letter` | Enveloppe JSON d'échec |
+| *(compteur)* | `events:<consumer>:attempts` (Hash) | Tentatives par empreinte SHA-256 du message |
+
+### Suivi d'un événement (mode `redis-lists`, sortie réelle)
+
+```text
+$ EVENTS_TRANSPORT=redis-lists docker compose up -d car-rental-service insurance-service
+$ curl -s -H "X-Admin-Token: …" localhost:8080/admin/outbox
+{"transport":"redis-lists","publishedVersions":[1,2],"rows":{"PENDING":0,"PUBLISHED":16,"FAILED":0,"PUBLISHING":0,"oldestUnpublishedAgeSeconds":0}}
+
+### A. Insurance arrêté : les faits attendent dans les Lists « ready »
+POST /rentals -> RENT-B878EB4D
+$ redis-cli --scan --pattern "events:*"
+events:insurance-service:ready
+events:rental-query:ready
+$ redis-cli TYPE events:insurance-service:ready ; LLEN ; LLEN events:rental-query:ready
+list
+1
+1
+$ redis-cli LRANGE events:insurance-service:ready 0 9   (V2)
+{"eventId":"7f785742-f2c6-4dec-b36f-3ab12ce82a02","eventType":"RentalConfirmed","eventVersion":2,...,"correlationId":"lab02-redis",...
+$ redis-cli LRANGE events:rental-query:ready 0 9        (V1)
+{"eventId":"7f785742-f2c6-4dec-b36f-3ab12ce82a02","eventType":"RentalConfirmed","eventVersion":1,...,"correlationId":"lab02-redis",...
+
+### B. Crash simulé entre LMOVE et LREM (événement abandonné dans processing)
+$ redis-cli LMOVE events:insurance-service:ready events:insurance-service:processing LEFT RIGHT
+ready=0 processing=1
+$ docker compose start insurance-service
+2026-12-10T09:45:36.449 WARN Recovered 1 unacknowledged event(s) from events:insurance-service:processing
+2026-12-10T09:45:38.199 INFO [corr=lab02-redis] insurance-service RentalConfirmed v2 -> APPLIED via redis-lists
+2026-12-10T09:45:38.269 INFO [corr=lab02-redis] rental-query RentalConfirmed v1 -> APPLIED via redis-lists
+2026-12-10T09:45:39.303 INFO [corr=lab02-redis] rental-query InsuranceOfferProposed v1 -> APPLIED via redis-lists
+ready=0 processing=0 rental-query:ready=0
+
+### C. Redélivrance du même payload (RPUSH x2) : un seul effet
+2026-12-10T09:46:08.996 INFO insurance-service RentalConfirmed v2 -> DUPLICATE via redis-lists
+2026-12-10T09:46:09.509 INFO insurance-service RentalConfirmed v2 -> DUPLICATE via redis-lists
+$ mongosh insurance --eval db.insurance_offers.countDocuments({rental_id:'RENT-B878EB4D'})
+1
+```
+
+Le même `eventId` est publié en V2 vers Insurance et en V1 vers la projection.
+Chaque abonné choisit sa version. Il n'y a qu'**un seul fait**.
+
+### Fenêtre de livraison partielle
+
+Dans l'étude de cas, le routeur fait `RPUSH` vers chaque List cible puis `LREM`
+sur `routing`. Un crash entre deux `RPUSH` laisse un abonné servi et l'autre
+non ; la reprise re-route tout, et le premier reçoit un doublon.
+
+Le projet supprime cette fenêtre **entre abonnés** :
+`RedisListsEventPublisher.FAN_OUT` exécute tous les `RPUSH` dans un seul script
+Lua, que Redis exécute atomiquement. Une fenêtre subsiste toutefois : le script
+réussit, puis le relais tombe avant de marquer la ligne `PUBLISHED`. La ligne
+est alors republiée **pour tous les abonnés** (doublons absorbés par
+l'idempotence, voir C ci-dessus). En contrepartie, le producteur connaît les
+Lists de ses abonnés, ce qui crée un couplage de destination que RabbitMQ
+supprime (lab 04).
+
+### AOF, mémoire et éviction
+
+```text
+$ redis-cli CONFIG GET appendonly / appendfsync / maxmemory-policy
+appendonly       yes
+appendfsync      everysec
+maxmemory-policy volatile-lru        (maxmemory 256mb)
+```
+
+- **AOF `everysec`** : après un crash de Redis, on peut perdre jusqu'à environ
+  1 s d'écritures, donc des éléments de List récemment ajoutés. Le fait reste
+  dans l'outbox (`PUBLISHED`) : cette perte **n'est pas** rattrapée
+  automatiquement. C'est une limite de la référence Redis, et l'une des raisons
+  de cibler RabbitMQ (files durables, confirms après écriture disque).
+- **Éviction `volatile-lru`** : seules les clés **avec TTL** (cache des devis,
+  marqueurs d'idempotence) peuvent être évincées. Les Lists d'événements n'ont
+  pas de TTL et ne sont **jamais** évincées silencieusement. Si la mémoire est
+  pleine de clés sans TTL, les écritures échouent (`OOM`), la publication
+  échoue et l'outbox réessaie. L'étude de cas utilisait `allkeys-lru`, qui
+  pouvait évincer une file entière sans erreur.
+
+## Partie E — Propriétés de la projection
+
+| Propriété | Preuve actuelle | Limite restante |
+|---|---|---|
+| Gestion des doublons | `projection_events._id = eventId`, test d'existence et insertion dans la même transaction que la vue. Rejeu → `DUPLICATE` (lab 03). | Le même fait republié sous un **nouvel** `eventId` serait appliqué deux fois. Les statuts restent justes, mais le compteur `applied_events` serait faux. |
+| Ordre inversé | Statut d'assurance monotone `NONE < PROPOSED < ACCEPTED`, champs de location indépendants. Test `adverseOrderConvergesToTheSameState` (Accepted → Rental → Proposed). | `last_event_at` repose sur l'horloge des producteurs (dérive possible). |
+| API sur état partiel | `404`, puis `PARTIAL`, puis `COMPLETE` (preuves ci-dessus) | Le client ne sait pas s'il doit attendre : pas de délai attendu publié. |
+| Source de reconstruction | `projection_events` (archive complète, sans TTL) | Les faits antérieurs à la création de la projection n'y sont pas : il faudrait un amorçage depuis l'outbox du producteur. |
+| Compatibilité des schémas historiques | `RentalFacts` lit V1 **et** V2. Test `v1AndV2OfTheSameFactUpcastToTheSameBusinessFacts`. | Supprimer le support de V1 suppose de convertir d'abord l'archive. |
+| Runbook de reconstruction | `POST /admin/rental-views/rebuild` : pause du consommateur → rejeu trié → `rental_views_rebuild` (+ index) → `renameCollection(dropTarget)` → reprise | Mono-instance. Les lecteurs voient l'ancienne vue jusqu'au renommage atomique. |
+
+```text
+$ curl -X POST -H "X-Admin-Token: …" localhost:8081/admin/rental-views/rebuild
+{"archivedEvents":19,"views":9}
+Vue reconstruite identique à la vue incrémentale (statuts et primes)
+[ '_id_', 'ix_views_customer_last_event' ]
+```
+
+## Questions de revue
+
+**Quel état fait autorité une fois la projection construite ?** Toujours les
+agrégats : `rental.rentals` pour la location et `insurance.insurance_offers`
+pour l'assurance. `rental_views` est une copie jetable : en cas de divergence,
+on la reconstruit, on ne la corrige jamais à la main.
+
+**Quand la duplication sert-elle l'autonomie plutôt que de créer une dérive ?**
+Quand la copie est alimentée **uniquement** par des faits publiés, qu'elle a
+une règle d'idempotence et d'ordre, et qu'une procédure de reconstruction
+existe. Une copie modifiée par d'autres chemins (écriture directe, batch) dérive
+sans possibilité de réparation.
+
+**Quel sens métier manque au CDC brut ?** L'intention : un change stream dit
+« le champ `status` est passé à `ACTIVE` », pas « une location a été confirmée
+pour ce client à ce prix ». Il expose le schéma interne, mélange les mises à
+jour techniques (version, index) et n'a pas de version de contrat.
+
+**Pourquoi une livraison en double peut-elle produire un seul effet métier ?**
+Parce que l'effet est conditionné par une contrainte durable vérifiée dans la
+même transaction que l'effet : index uniques `source_event_id`/`rental_id` pour
+l'offre, `_id = eventId` pour l'archive de la projection, et `SET NX` atomique
+avec `ZINCRBY` (Lua) pour pricing. Preuve : deux `RPUSH` du même payload donnent
+deux `DUPLICATE` et une seule offre.
+
+**Quelle capacité supplémentaire un journal retenu apporte-t-il par rapport aux
+Redis Lists ?** Le **rejeu** : une List est consommée de façon destructive
+(`LMOVE` puis `LREM`), donc un nouvel abonné ou une projection corrigée ne peut
+pas relire l'historique. Un journal retenu (Kafka, Redis Streams) garde les
+faits et laisse chaque groupe repartir d'un offset. Le projet compense avec
+l'archive `projection_events` (voir lab 08).
