@@ -1,0 +1,333 @@
+---
+title: "Fonctionnalités NoSQL intégrées au projet"
+subtitle: "Redis et MongoDB, d'après le programme du dépôt NoSQL"
+date: 2026-12-10
+---
+
+## Correspondance avec le programme du README NoSQL
+
+| Thème du README | Lab NoSQL | Mise en œuvre dans `rental` | Service |
+|---|---|---|---|
+| Modèles NoSQL, accès, agrégats, cohérence | 07 | Modèles guidés par les accès, décisions de partition | Tous |
+| Structures Redis, persistance, messagerie | 08 | String + TTL (cache), INCR, Hash, Sorted Set, `SET NX EX`, AOF, éviction | pricing-service |
+| Redis Lists avec Spring Boot | 08b + devoir 08b+ | Protocole fiable `ready`/`processing`, `LMOVE`/`LREM`, reprise, idempotence, DLQ, fan-out, outbox | car-rental (producteur), insurance (consommateur) |
+| Documents MongoDB avec `mongosh` | 11b | Documents `rentals` (BSON, sous-documents, tableaux), index, `explain`, agrégation, transition conditionnelle | car-rental-service |
+| MongoDB avec Spring Data | 11c | `@Document`/`@Field`, requêtes dérivées, `DuplicateKeyException` → 409 | car-rental, insurance |
+| MongoDB comme stockage d'agrégat | 12 | `insurance_offers` + outbox dans une transaction multi-documents | insurance-service |
+| MongoDB comme projection de requête | 13 | `rental_views` + archive `projection_events` + reconstruction | insurance-service (module query) |
+
+## Lab 07 — Modélisation guidée par les accès
+
+| # | Question | Famille adaptée | Modèle retenu dans le projet |
+|---|---|---|---|
+| 1 | Trouver une location par identifiant | Clé-valeur / document | `rentals`, index unique `ux_rentals_rental_id` |
+| 2 | Locations actives d'un client, plus récentes d'abord | Document + index composé | `ix_rentals_customer_status_created` (`customer_id`, `status`, `created_at` desc) : `IXSCAN`, 1 clé examinée |
+| 3 | Voiture et offre d'assurance acceptée, ensemble | Document dénormalisé | `rental_views` : un document par location, alimenté par les faits |
+| 4 | Événements à fort volume d'écriture | Colonnes larges | *(conception)* clé de partition `(rental_id)` ou `(jour, bucket)`, clustering `occurred_at` ; dans le projet, ce rôle est tenu par le courtier ou un journal (lab EDA 08) |
+| 5 | Plus court chemin entre clients ayant partagé un véhicule | Graphe | *(conception)* nœuds `Customer`, `Vehicle` ; arête `RENTED {from, to}` ; `shortestPath` |
+
+**Duplications et réparation**
+
+| Donnée dupliquée | Source de vérité | Réparation |
+|---|---|---|
+| Instantané du véhicule dans `rentals`, `insurance_offers`, `rental_views` | Catalogue au moment de la confirmation | Volontairement figé : l'historique ne doit pas changer |
+| Prix et période dans `insurance_offers` et `rental_views` | `rentals` (car-rental) | Republication du fait, rejeu de DLQ, reconstruction de la vue |
+| Statut et primes dans `rental_views` | `insurance_offers` | `POST /admin/rental-views/rebuild` |
+| Compteurs et classement Redis | Faits `RentalConfirmed` | Recalcul en relisant les faits (il faudrait un journal retenu) |
+
+**Frontière d'atomicité pour l'acceptation** : un seul document,
+`insurance_offers`. Le `findAndModify` conditionnel `PROPOSED → ACCEPTED` et la
+ligne d'outbox sont dans la même transaction.
+
+**Partition entre régions**
+
+| Opération | Décision | Conséquence métier |
+|---|---|---|
+| Afficher un résumé de location | Continuer, données possiblement **périmées** (projection locale) | Le client voit un statut d'assurance en retard ; acceptable |
+| Accepter une offre d'assurance | **Rejeter** hors de la région propriétaire | Évite deux acceptations divergentes d'un contrat |
+| Ajouter un événement analytique | **Continuer**, fusion ultérieure | Statistiques en retard, sans perte |
+| Changer le véhicule attribué | **Rejeter** | L'invariant « une location ACTIVE par voiture » (index unique partiel) ne peut pas être garanti des deux côtés |
+
+## Lab 08 — Structures Redis dans `pricing-service`
+
+| Besoin | Structure | Clé | Commandes |
+|---|---|---|---|
+| Cache des devis | String + TTL | `pricing:v1:quote:{category}:{days}` | `GET`, `SET … EX 300` |
+| Nombre total de devis | String compteur | `pricing:v1:quotes:total` | `INCR` |
+| Devis par catégorie | Hash | `pricing:v1:quotes:by-category` | `HINCRBY`, `HGETALL` |
+| Classement de la demande | Sorted Set | `pricing:v1:demand:rentals`, `…:days` | `ZINCRBY`, `ZREVRANGE … WITHSCORES` |
+| Idempotence du consommateur | String `NX` + TTL | `pricing:v1:processed:{eventId}` (7 jours) | `SET NX EX` dans un script Lua avec les `ZINCRBY` |
+| File de travail | List | `events:<consumer>:ready/processing/dead-letter` | `LMOVE`, `LREM`, `RPUSH` |
+
+**Pourquoi pas un Set pour l'idempotence ?** Un `SADD` dans un Set grossit
+sans limite et ne s'expire pas membre par membre. Un marqueur `SET NX EX` par
+événement borne la fenêtre de déduplication (7 jours) et la mémoire. Ce choix
+est cohérent avec `volatile-lru`, qui peut évincer ces marqueurs sous
+pression. Atomicité : le marqueur et l'effet (`ZINCRBY`) sont dans **un seul
+script Lua** ; l'ordre « vérifier puis ajouter » n'est pas sûr.
+
+```text
+$ curl -s -D - -X POST localhost:8000/quotes -d {"category":"standard","days":5}   (x2)
+x-cache: MISS
+x-cache: HIT
+$ redis-cli --scan --pattern "pricing:v1:*"
+      1 pricing:v1:demand:days
+      1 pricing:v1:demand:rentals
+      8 pricing:v1:processed:<eventId>
+      1 pricing:v1:quote:premium:4
+      1 pricing:v1:quote:standard:5
+      1 pricing:v1:quotes:by-category
+      1 pricing:v1:quotes:total
+$ redis-cli TYPE / TTL / GET pricing:v1:quote:standard:5
+string
+299
+{"category": "standard", "days": 5, "daily_rate": 60.0, "total": 300.0, "currency": "EUR"}
+$ redis-cli HGETALL pricing:v1:quotes:by-category
+economy 7 / standard 6 / premium 3
+$ redis-cli ZREVRANGE pricing:v1:demand:rentals 0 -1 WITHSCORES
+standard 3 / economy 3 / premium 2
+$ redis-cli TTL pricing:v1:processed:<eventId>   # fenêtre de déduplication 7 jours
+603869
+```
+
+**Redis est une optimisation, pas une dépendance** :
+
+```text
+### Redis arrêté : pricing continue de répondre
+HTTP/1.1 200 OK
+x-cache: MISS
+{"category":"economy","days":2,"daily_rate":40.0,"total":80.0,"currency":"EUR"}
+{"redis":"unavailable: Error -3 connecting to redis:6379. …","total":null,…}
+```
+
+**Persistance** (AOF `everysec`, volume `redis-data`) : redémarrer Redis seul
+conserve les clés, et un TTL écoulé donne `-2` (clé absente).
+
+```text
+$ redis-cli GET training:probe:aof -> written-105948
+$ redis-cli GET pricing:v1:quotes:total -> 27
+Container projet-redis-1  Started
+$ redis-cli GET training:probe:aof -> written-105948   (après restart)
+$ redis-cli GET pricing:v1:quotes:total -> 27   (après restart)
+$ redis-cli TTL pricing:v1:quote:standard:5 -> -2
+```
+
+`docker compose down -v` supprimerait le volume, donc toutes les clés, y
+compris les Lists d'événements.
+
+**Pub/Sub, Lists ou Streams**
+
+| Critère | Pub/Sub | Lists (projet) | Streams |
+|---|---|---|---|
+| Événement publié pendant que l'abonné est hors ligne | Perdu | Conservé dans `ready` | Conservé |
+| Consommateurs concurrents | Non (tous reçoivent) | Oui (`LMOVE`) | Oui (groupe) |
+| Groupes indépendants | Oui, mais sans durabilité | Une List par abonné (fan-out Lua) | Natif (`XREADGROUP`) |
+| Acquittement et reprise | Non | Applicatifs (`processing`, `LREM`) | Natifs (`XACK`, `XAUTOCLAIM`) |
+| Rejeu | Non | Non (consommation destructive) | Oui (`XRANGE`, nouveau groupe depuis `0`) |
+
+## Lab 08b et devoir 08b+ — Redis Lists fiables depuis Spring Boot
+
+Le devoir part d'un `LPOP` destructif. `RedisListWorker` implémente les
+incréments demandés :
+
+| Incrément | Implémentation | Test |
+|---|---|---|
+| 1. `ready` → `processing` atomique | `lists.move(ready, LEFT, processing, RIGHT)` (= `LMOVE … LEFT RIGHT`) | `movesAtomicallyFromReadyLeftToProcessingRight…` |
+| 2. Ack après succès | `LREM processing 1 raw` **après** le commit, jamais dans un `finally` ; anomalie journalisée si le résultat ≠ 1 | même test (ordre vérifié) + `failedProcessingLeavesTheEventInProcessing` |
+| 3. Pannes et reprise | Injection déterministe (`RENT-FLAKY-`/`RENT-POISON-`) ; reprise au démarrage `LMOVE processing RIGHT → ready LEFT` (ordre conservé) | `recoveryMovesProcessingRightToReadyLeftUntilEmpty` + preuve « Recovered 1 » (lab EDA 02) |
+| 4. Idempotence | **Track B** : contrainte unique MongoDB (`source_event_id`) + transaction locale. **Track A** dans pricing (marqueur Redis atomique en Lua) | Preuve `DUPLICATE` ×2, 1 seul document |
+| Extension A — DLQ | Erreurs permanentes et tentatives dépassées → `RPUSH dead-letter` + `LREM` dans un seul script Lua | `poisonEventIsMovedToTheDeadLetterListInOneScript` |
+| Extension B — délai de visibilité | Conception : Sorted Set d'échéances (lab EDA 03, section 6) | — |
+| Extension C — consommateurs indépendants | Fan-out côté producteur, atomique en Lua, une List par abonné | `redisFanOutAppendsToEverySubscriberListInOneScript` |
+| Extension D — outbox transactionnel | Outbox MongoDB + relais (lab EDA 06) | `OutboxRelayTest` |
+
+**Tableau de garanties**
+
+| Question | V1 : `LPOP` | V2 : move + ack (projet) |
+|---|---|---|
+| Un événement peut-il être perdu après retrait ? | Oui (crash entre `LPOP` et l'écriture) | Non : il reste dans `processing` |
+| Peut-il être livré deux fois ? | Non | Oui (reprise après commit, avant `LREM`) → idempotence |
+| L'acquittement est-il explicite ? | Non | Oui (`LREM`) |
+| Le travail abandonné est-il inspectable ? | Non | Oui (`LRANGE processing`) |
+| La reprise est-elle sûre avec plusieurs instances ? | — | **Non** (conception à délai de visibilité requise) |
+| L'historique consommé est-il rejouable ? | Non | Non (seulement la DLQ) |
+
+Atomicité d'une commande Redis ≠ atomicité métier de bout en bout. Sémantique
+de livraison : au moins une fois. Idempotence métier : index unique MongoDB.
+Durabilité : AOF `everysec`. Rejeu : absent.
+
+## Lab 11b — Documents MongoDB (`mongosh`)
+
+Document réel de la collection `rental.rentals` (écrit par Spring Data) :
+
+```text
+{
+  _id: ObjectId('6b1a7266e6ddcb4ba35ccaa8'),
+  rental_id: 'RENT-0DCFC6F2',
+  customer_id: 'CUST-LAB07',
+  vehicle: { plate_number: 'DEF456', brand: 'BMW', category: 'premium' },
+  status: 'ACTIVE',
+  options: [ 'GPS', 'ADDITIONAL_DRIVER' ],
+  period: { start_date: ISODate('2026-12-10T00:00:00.000Z'), end_date: ISODate('2026-12-14T00:00:00.000Z'), days: 4 },
+  price: { daily_rate: Decimal128('100.00'), total: Decimal128('400.00'), currency: 'EUR' },
+  correlation_id: 'lab07-103534',
+  created_at: ISODate('2026-12-10T09:35:34.546Z'),
+  version: Long('0'),
+  _class: 'com.example.rental.booking.Rental'
+}
+```
+
+- **Types BSON** : `Decimal128` pour l'argent (pas de `double`, pas de
+  chaîne : Spring Data mappe `BigDecimal` en chaîne par défaut, d'où
+  `@Field(targetType = DECIMAL128)`), `ISODate`, sous-documents et tableau.
+- **Incorporation ou référence** (partie E) : le véhicule est **incorporé**
+  sous forme d'instantané immuable. L'historique se lit en une requête, et un
+  changement de catégorie au catalogue ne doit pas réécrire les locations
+  passées. Une référence `vehicleId` ne servirait que pour un véhicule à cycle
+  de vie mutable, propriété du catalogue.
+- **Plans d'exécution** :
+
+```text
+### Plan : locations actives d'un client, plus récentes d'abord
+{ stage: 'IXSCAN', index: 'ix_rentals_customer_status_created', keysExamined: 1, docsExamined: 1, returned: 1 }
+### Plan sans index adapté (filtre sur un champ non indexé)
+{ stage: 'COLLSCAN', docsExamined: 8, returned: 8 }
+```
+
+- **Index** (déclarés et nommés dans `MongoIndexInitializer`) :
+  `ux_rentals_rental_id` (unique), `ix_rentals_customer_status_created`,
+  `ix_rentals_status_category`, et `ux_rentals_active_plate`, **unique
+  partiel** `{status: 'ACTIVE'}`, qui empêche deux locations actives de la
+  même voiture, y compris en cas de requêtes concurrentes :
+
+```text
+E11000 duplicate key error collection: rental.rentals index: ux_rentals_active_plate dup key: { vehicle.plate_number: "DEF456" }
+```
+
+- **Agrégation** `$match → $group → $project → $sort` (`RentalQueries.statisticsByCategory`) :
+
+```text
+$ curl -s localhost:8080/rentals/stats/by-category
+[{"category":"economy","rentalCount":3,"totalDays":6,"revenue":240.00,"averageDailyRate":40.00},
+ {"category":"premium","rentalCount":2,"totalDays":5,"revenue":500.00,"averageDailyRate":100.00},
+ {"category":"standard","rentalCount":3,"totalDays":4,"revenue":240.00,"averageDailyRate":60.00}]
+```
+
+- **Transition atomique conditionnelle** (partie H) : le retour
+  (`markReturned`) filtre sur `{rental_id, status: 'ACTIVE'}`. Un second retour
+  donne `modifiedCount = 0`, donc `409`. Cette garantie ne publie rien
+  atomiquement vers un courtier : c'est le rôle de l'outbox.
+
+## Lab 11c — Spring Data MongoDB
+
+| Notion | Où |
+|---|---|
+| Collection, noms physiques | `@Document("rentals")`, `@Field("rental_id")`, `@Field("customer_id")`… |
+| Identité technique ou métier | `_id` (ObjectId) / `rental_id` (unique) |
+| Requêtes dérivées | `findByCustomerIdAndStatusOrderByCreatedAtDesc`, `findByStatusAndVehicle_Category` (chemin imbriqué explicite avec `_`) |
+| Intégrité | index unique → erreur du driver → `DuplicateKeyException` → `ApiExceptionHandler` → **409** |
+| Transactions | `MongoTransactionManager` + `@Transactional` (replica set `rs0`) |
+
+```text
+$ curl -s "localhost:8080/rentals?customerId=CUST-LAB07&status=ACTIVE"
+[{"rentalId":"RENT-0DCFC6F2","customerId":"CUST-LAB07","status":"ACTIVE","vehicle":{"plateNumber":"DEF456",…}]
+# Test d'intégration : même rentalId deux fois → 201 puis 409 "A rental with this business identifier already exists"
+```
+
+Vérifier `findByRentalId` avant `save` ne remplacerait pas l'index unique :
+deux requêtes concurrentes passeraient toutes deux la vérification avant
+d'écrire.
+
+## Lab 12 — MongoDB comme stockage d'agrégat (`insurance_offers`)
+
+```text
+{
+  rental_id: 'RENT-0DCFC6F2',
+  source_event_id: '0c5ec540-c258-44e2-b3ff-691ebc4320a5',
+  source_event_version: 2,
+  customer_id: 'CUST-LAB07',
+  vehicle: { plate_number: 'DEF456', brand: 'BMW', category: 'premium' },
+  days: 4, options: [ 'GPS', 'ADDITIONAL_DRIVER' ],
+  daily_premium: Decimal128('12.00'), total_premium: Decimal128('48.00'), currency: 'EUR',
+  status: 'ACCEPTED', proposed_event_id: 'e66afa58-…', accepted_event_id: '7a3698f2-…',
+  version: Long('1'), …
+}
+[ '_id_', 'ux_offers_rental_id (unique)', 'ux_offers_source_event_id (unique)', 'ix_offers_status_created' ]
+```
+
+- **`event_id` et `rental_id` uniques** : le premier rend la redélivrance
+  idempotente, le second porte l'invariant « une offre par location » (même
+  pour deux faits distincts).
+- **Double livraison** : deux `DUPLICATE`, `countDocuments = 1` (lab EDA 03).
+- **Acceptation répétée** : une seule transition, une seule identité
+  d'événement accepté.
+
+```text
+$ curl -s -X POST localhost:8081/insurance/offers/RENT-55028FF6/accept   # appel 1
+{'status': 'ACCEPTED', 'dailyPremium': 12.0, 'totalPremium': 36.0, 'acceptedAt': '2026-12-10T09:59:47.369Z'}
+$ curl -s -X POST localhost:8081/insurance/offers/RENT-55028FF6/accept   # appel 2
+{'status': 'ACCEPTED', 'dailyPremium': 12.0, 'totalPremium': 36.0, 'acceptedAt': '2026-12-10T09:59:47.369Z'}
+{ version: Long('1'), outbox: [ { _id: 'InsuranceOfferAccepted', rows: 1 }, { _id: 'InsuranceOfferProposed', rows: 1 } ] }
+```
+
+- **Pourquoi l'offre fait autorité** : c'est le seul endroit où l'acceptation
+  est décidée, avec un invariant tenu dans un document. La vue `rental_views`
+  n'en est qu'une copie.
+- **Pourquoi un replica set** : l'offre et sa ligne d'outbox sont deux
+  documents de deux collections, donc une transaction multi-documents, que
+  MongoDB n'autorise que sur un replica set ou un cluster shardé.
+
+**Évolution de schéma (champ facultatif `coverage`)** — plan progressif :
+
+1. Le lecteur tolère l'absence du champ (valeur par défaut `BASIC`).
+   Déploiement.
+2. L'écrivain renseigne `coverage` pour les nouvelles offres. Déploiement
+   progressif : les deux versions cohabitent sans erreur.
+3. Migration en arrière-plan (`updateMany({coverage: {$exists: false}},
+   {$set: {coverage: 'BASIC'}})` par lots), éventuellement avec un champ
+   `schema_version`.
+4. Seulement ensuite, rendre le champ obligatoire dans le code ou dans un
+   validateur `$jsonSchema`.
+5. Si le champ doit sortir de l'agrégat, publier une nouvelle version
+   d'événement (procédure du lab EDA 06).
+
+| Critère | Ancien modèle SQL (étude de cas) | Document `insurance_offers` |
+|---|---|---|
+| Lecture d'une offre | Jointure offre + véhicule | Un document |
+| Invariant d'unicité | Contrainte `UNIQUE` | Index unique (équivalent) |
+| Transaction offre + outbox | Transaction SQL locale | Transaction multi-documents (replica set) |
+| Évolution du schéma | Migration DDL bloquante | Lecteur tolérant, puis migration progressive |
+| Requêtes ad hoc et rapports | SQL riche | Pipeline d'agrégation |
+
+**Panne entre la transaction et la publication** : le scénario
+`course.py resilience` montre l'outbox car-rental, et le code de l'outbox
+insurance est identique. La ligne reste `PENDING`, puis part après
+redémarrage. Une publication réussie suivie d'un échec du marquage
+`PUBLISHED` produit un doublon, absorbé par l'archive `_id = eventId` de la
+projection.
+
+## Lab 13 — MongoDB comme projection de requête (`rental_views`)
+
+| Tâche | Preuve |
+|---|---|
+| Contrats et abonnements V1 | Lab EDA 04 : bindings `rental.confirmed.v1`, `insurance.offer-*.v1` → `rental-query.events` |
+| Convergence | `404` → `PARTIAL` → `COMPLETE` (`PROPOSED`, puis `ACCEPTED`) — lab EDA 02, partie B |
+| Redélivrance | `DUPLICATE` (archive `_id = eventId`) |
+| Ordre inversé (accepted, rental, proposed) | Test `adverseOrderConvergesToTheSameState` |
+| Service arrêté puis repris | Lab EDA 01 et 02 : faits en attente dans la file ou la List, appliqués au redémarrage |
+| Reconstruction | `POST /admin/rental-views/rebuild` → `{"archivedEvents":19,"views":9}`, vue identique, index recréés |
+
+**Runbook de reconstruction** : pause du consommateur (`RabbitListenerEndpointRegistry`
+ou drapeau Redis), relecture de `projection_events` triée par `occurred_at`,
+écriture dans `rental_views_rebuild` avec ses index, `renameCollection(dropTarget)`
+atomique, puis reprise du consommateur. L'archive n'a **pas de TTL** : c'est
+la seule source de reconstruction. La supprimer rendrait la vue
+irréparable.
+
+**Proposition de migration vers Redis Streams** (conception) : stream
+`events:rental-confirmed:v2` (`XADD … MINID ~ <now-30j>`), groupes
+`insurance-service` et `rental-query`, point de reprise = `XACK` + liste des
+messages en attente (`XPENDING`/`XAUTOCLAIM` à la place de `processing` et de
+la reprise maison). Le rejeu d'une nouvelle version de projection passe par
+un nouveau groupe `rental-query-v2` lu depuis `0` vers `rental_views_v2`,
+puis un renommage. La voie Lists reste en place pendant la comparaison.
