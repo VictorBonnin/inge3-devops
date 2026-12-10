@@ -1,0 +1,112 @@
+---
+title: "Lab 08 (optionnel) — Conception d'un journal retenu Kafka"
+subtitle: "Rendu EDA appliqué au projet rental"
+date: 2026-12-10
+---
+
+## Objectif et périmètre
+
+Concevoir une comparaison Kafka sans modifier le cœur RabbitMQ.
+
+::: {.callout-note}
+Conformément à l'énoncé (« No Kafka implementation is required »), ce lab est
+une **conception**. Aucune brique Kafka n'est déployée. La conception
+s'appuie sur ce qui existe déjà : contrats V1/V2, idempotence par `eventId`,
+transactions MongoDB et archive de projection.
+:::
+
+## 1. Topic, rétention, partitions et clé
+
+| Paramètre | Choix | Justification |
+|---|---|---|
+| Topic | `rental.confirmed.v2` (un topic par type et version majeure) ; `rental.confirmed.v1` pendant la migration | Même convention que les clés de routage RabbitMQ. Le retrait d'une version correspond à l'arrêt d'un topic |
+| Rétention | `cleanup.policy=delete`, `retention.ms` = 30 jours | Couvre le rejeu d'une projection et la reprise d'un consommateur arrêté plusieurs jours. L'historique long terme reste dans les agrégats |
+| Partitions | 6 | Parallélisme maximal de 6 instances par groupe, suffisant pour le volume visé. Augmenter plus tard redistribue les clés et casse l'ordre par clé |
+| Clé | `rentalId` | Tous les faits d'une location dans la même partition, donc ordonnés |
+| Réplication | `replication.factor=3`, `min.insync.replicas=2`, producteur `acks=all` + `enable.idempotence=true` | Équivalent des confirms : écriture acquittée par 2 répliques au moins |
+| Insurance | Topics `insurance.offer-proposed.v1`, `insurance.offer-accepted.v1`, clé `rentalId` | Proposed et Accepted d'une même location restent ordonnés |
+
+## 2. Groupes de consommateurs
+
+```{mermaid}
+flowchart LR
+  P[car-rental-service<br/>relais outbox] -->|clé rentalId| T[(rental.confirmed.v2<br/>P0 … P5)]
+  T --> G1[groupe insurance-service<br/>offset propre]
+  T --> G2[groupe rental-query-v1<br/>offset propre]
+  T --> G3[groupe pricing-demand<br/>offset propre]
+  I[insurance-service<br/>relais outbox] -->|clé rentalId| T2[(insurance.offer-*.v1)]
+  T2 --> G2
+```
+
+Chaque abonnement RabbitMQ (une file) devient un **groupe**. Les instances
+d'un même groupe se partagent les partitions (consommateurs concurrents) ; les
+groupes différents lisent tous les faits indépendamment (fan-out). Ajouter un
+abonné revient à créer un groupe, sans aucune déclaration côté courtier.
+
+## 3. Garantie d'ordre pour deux locations de clés différentes
+
+**Aucune.** `RENT-A` et `RENT-B` peuvent tomber dans des partitions
+différentes et être traitées dans n'importe quel ordre relatif. Kafka ne
+garantit l'ordre qu'**à l'intérieur d'une partition**, donc pour une même clé.
+Les gestionnaires actuels n'ont pas besoin d'un ordre global : chaque fait ne
+touche qu'une location (lab 02, partie E). Entre topics différents
+(`rental.confirmed` et `insurance.offer-*`), il n'y a pas non plus d'ordre,
+d'où la projection monotone, qui reste nécessaire.
+
+## 4. Moment du commit d'offset autour de la transaction MongoDB
+
+Deux options pour le consommateur Insurance :
+
+1. **Commit après la transaction** (`enable.auto.commit=false`, commit
+   synchrone après `TX {offre + outbox}`). En cas de crash entre les deux, la
+   partition est relue depuis le dernier offset et le fait est redélivré →
+   `DUPLICATE` via `ux_offers_source_event_id`. C'est **au moins une fois**,
+   identique au chemin RabbitMQ actuel, et c'est l'option retenue.
+2. **Offset stocké dans MongoDB**, dans la même transaction que l'effet
+   (collection `kafka_offsets {group, topic, partition, offset}`), avec
+   repositionnement (`seek`) au démarrage. L'effet et la position deviennent
+   atomiques : on obtient un « effectivement une fois » **limité à la base
+   insurance**. C'est utile pour une projection volumineuse, mais cela ajoute
+   de la complexité au rééquilibrage du groupe.
+
+Dans les deux cas, on ne revendique pas d'« exactement une fois » de bout en
+bout. Les transactions Kafka (`read_committed`) ne couvrent pas MongoDB.
+
+## 5. Rejeu et remplacement d'une projection
+
+1. Déployer la nouvelle logique sous un **nouveau groupe**
+   (`rental-query-v2`), qui écrit dans **une nouvelle collection**
+   (`rental_views_v2`).
+2. Démarrer le groupe avec `auto.offset.reset=earliest` : il relit les
+   30 jours retenus de chaque topic.
+3. Surveiller le retard (`records-lag-max`) jusqu'à environ 0, puis comparer
+   `rental_views` et `rental_views_v2` (comptages, échantillons).
+4. Basculer la lecture (`renameCollection` atomique, comme
+   `ProjectionRebuildService`), puis arrêter et supprimer l'ancien groupe.
+5. Pour les faits plus anciens que la rétention, amorcer depuis l'archive
+   `projection_events` ou depuis l'outbox du producteur. Une projection ne
+   peut pas être reconstruite au-delà de la rétention sans cette source.
+
+Avec RabbitMQ, l'étape 2 est impossible : un message acquitté est supprimé, ce
+qui explique l'archive `projection_events` du projet.
+
+## 6. Décision RabbitMQ / Kafka
+
+| Critère | RabbitMQ (implémenté) | Kafka (conçu) |
+|---|---|---|
+| Perte | Confirm après écriture ; persistant ; un seul nœud ici (quorum recommandé) | `acks=all` + `min.insync.replicas=2` : résiste à la perte d'un broker |
+| Doublons | Au moins une fois (relais, redélivrance) → idempotence par `eventId` | Au moins une fois (commit après l'effet) → même idempotence ; producteur idempotent contre les doublons réseau |
+| Ordre | Par file, perturbé par retry, rejeu et `requeue` | Par clé (partition) ; un retry bloquant préserve l'ordre mais bloque la partition |
+| Fan-out | Binding vers une file par abonné ; routage fin par clé `topic` | Un groupe par abonné ; filtrage côté consommateur ou topic par type |
+| Retry et DLQ | Natifs (DLX, TTL, `x-death`) | À construire : topics `…retry-5s`, `…dlt`, ou retry bloquant |
+| Rejeu | Non : seulement la DLQ et l'archive applicative | Oui, dans la limite de la rétention, par groupe |
+| Coût d'exploitation | Faible (un nœud, `definitions.json`) | Plus élevé (3 brokers, KRaft, partitions, rééquilibrages) |
+
+**Décision** : conserver **RabbitMQ** pour le cœur, car le volume est modeste,
+le routage fin et le retry/DLQ natifs servent directement le besoin, et
+l'exploitation est simple. **Kafka se justifierait** le jour où plusieurs
+nouvelles projections ou analyses devront **relire l'historique** sans
+solliciter les producteurs, ou si le débit dépasse ce qu'une file par abonné
+supporte. Le contrat (enveloppe, `eventId`, versions) est déjà indépendant du
+transport, ce qui rend la bascule possible sans changer les consommateurs
+métier.
