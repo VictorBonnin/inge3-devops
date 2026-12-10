@@ -1,0 +1,16 @@
+# Gitleaks configuration: all default rules stay active.
+title = "rental platform"
+
+[extend]
+useDefault = true
+
+# RabbitMQ routing keys ("routing_key": "insurance.offer-accepted.v1") are
+# topology names, not credentials, but match the generic-api-key rule.
+# Only a line made of that single JSON field with a lowercase dotted value
+# (letters, digits, '.', '-') is allowed; every other line is still scanned.
+# The classic [allowlist] table is used for compatibility with gitleaks
+# 8.24 (gitleaks-action) and later versions.
+[allowlist]
+description = "RabbitMQ routing keys in the versioned broker topology"
+regexTarget = "line"
+regexes = ['''^\+?\s*"routing_key"\s*:\s*"[a-z0-9.-]+",?\s*$''']
